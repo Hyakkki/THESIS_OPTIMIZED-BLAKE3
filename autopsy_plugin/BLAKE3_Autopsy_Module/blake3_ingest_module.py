@@ -10,8 +10,11 @@ Implements the Autopsy integration of thesis Chapter 3 (Sections 3.4-3.5):
 * a per-job configuration selected in the ingest settings panel: C0 baseline,
   C1 buffer sizing only, C2 batching only, C3 threading only, C4 full optimized
   implementation, R1 MD5 and R2 SHA-256 (Table 8), plus a trial-block number;
-* adaptive transfer buffers (Table 7), batches of up to 32 files below 32 MiB
-  (C2, C4), and individual requests for files of 32 MiB and above;
+* adaptive transfer buffers (Table 7) with read-ahead for inputs of 32 MiB and
+  above (C1, C4), batches of up to 32 files below 32 MiB (C2, C4), and
+  individual requests for files of 32 MiB and above;
+* an untimed warm-up read of every file and of the evidence source before the
+  timed request, so the evaluated pass does not pay a cold cache;
 * exact byte-count and digest-format validation, the empty-input test vector,
   a batch probe and a profile probe at startup, and engine restart on failure;
 * optional verification passes after hashing (baseline BLAKE3, MD5, SHA-256 in
@@ -19,6 +22,12 @@ Implements the Autopsy integration of thesis Chapter 3 (Sections 3.4-3.5):
 * BLAKE3 Hash (Optimized) artifacts posted after the data source analysis, an
   HTML/JSON report in the case Reports folder, and one row per run appended to
   a trials CSV analyzed by dev/benchmark_blake3.py (``autopsy`` command).
+
+Test switches (environment variables, tuning only):
+  BLAKE3_STREAM_THREADS  cap the engine's native threads (passed as --threads)
+  BLAKE3_READ_AHEAD      0 turns read-ahead off
+  BLAKE3_BUFFER_TIERS    six buffer sizes replacing Table 7
+  BLAKE3_FILE_CACHE_WARMUP  0 turns the per-file warm-up read off
 
 Install this file, optimized_blake3_hasher.exe and autopsy-logo.png together in
 one Autopsy Python module directory.
@@ -28,6 +37,7 @@ import csv
 import datetime
 import json
 import os
+import Queue
 import shutil
 import threading
 import time
@@ -70,8 +80,8 @@ from org.sleuthkit.datamodel import TskData
 
 
 MODULE_NAME = "Optimized BLAKE3 Hasher"
-MODULE_VERSION = "5.0.0"
-MODULE_BUILD = "2026-11-25-chapter3-configurations-r1"
+MODULE_VERSION = "5.3.0"
+MODULE_BUILD = "2026-11-29-same-phase-passes-r6"
 KNOWN_EMPTY = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
 MAX_REPORT_ROWS = 100000
 
@@ -107,10 +117,32 @@ EVIDENCE_CACHE_WARMUP = (
     os.environ.get("BLAKE3_EVIDENCE_CACHE_WARMUP", "1").strip().lower()
     not in ("0", "false", "no", "off")
 )
+# Untimed read of every file just before its timed request, so the evaluated
+# pass does not pay a cold cache while the later verification passes read
+# from memory (the file-level counterpart of the evidence warm-up, Section 3.5).
+# Turn off (0) for everyday casework, where only the digests matter.
+FILE_CACHE_WARMUP = (
+    os.environ.get("BLAKE3_FILE_CACHE_WARMUP", "1").strip().lower()
+    not in ("0", "false", "no", "off")
+)
+# Adaptive-buffer configurations (C1, C4): for inputs of BLAKE3_SMALL_FILE_LIMIT
+# and above, a second thread reads the next chunk from Autopsy while the current
+# one is written to the engine, the streamed counterpart of the engine's
+# background-read path (optimized_blake3._pipelined_update). Same variable and
+# default as optimized_blake3.READ_AHEAD.
+READ_AHEAD = (
+    os.environ.get("BLAKE3_READ_AHEAD", "0").strip().lower()
+    not in ("0", "false", "no", "off")
+)
+READ_AHEAD_DEPTH = 3
+# Test switch: cap the engine's native threads (0 = Table 7 policy). Passed to
+# the engine as --threads, an option every engine build supports.
+STREAM_THREADS = _environment_integer("BLAKE3_STREAM_THREADS", 0, minimum=0)
 
 # ── Batch IPC tunables ───────────────────────────────────────────────────────
 # Number of small files queued per ingest thread before flushing one IPC batch.
 # Each ingest thread holds its own queue so total in-flight = BATCH_WINDOW × threads.
+# Same variable and default as optimized_blake3.BATCH_WINDOW (engine and app).
 BATCH_WINDOW = _environment_integer("BLAKE3_BATCH_WINDOW", 32)
 # Files at or above this size bypass the batch queue and use the single-file
 # path so they can benefit from native tree parallelism in the sidecar.
@@ -121,6 +153,76 @@ _SMALL_FILE_LIMIT = _environment_integer(
 BATCH_MAX_BYTES = _SMALL_FILE_LIMIT
 # Baseline / non-adaptive transfer buffer (Tables 6 and 8).
 FIXED_TRANSFER_BYTES = 1024 * 1024
+# Reusable buffer of each Table 7 size tier, in tier order:
+# <512 KiB, 512 KiB-<4 MiB, 4 MiB-<32 MiB, 32 MiB-<128 MiB, 128 MiB-<1 GiB, >=1 GiB.
+TABLE7_BUFFER_TIERS = (64 * 1024, 256 * 1024, 512 * 1024,
+                       2 * 1024 * 1024, 8 * 1024 * 1024, 16 * 1024 * 1024)
+
+
+def _parse_buffer_tiers(text):
+    """BLAKE3_BUFFER_TIERS: six sizes for the six Table 7 tiers (tuning only).
+
+    Same rules as optimized_blake3.parse_buffer_tiers, so the module and the
+    engine always pick the same tiers: bytes or K/M suffixes, e.g.
+    "64K,256K,512K,1M,1M,1M"; empty means Table 7; an invalid value falls
+    back to Table 7 and returns a message. Digests are unaffected.
+    """
+    if not text or not str(text).strip():
+        return TABLE7_BUFFER_TIERS, ""
+    try:
+        values = []
+        for part in str(text).split(","):
+            part = part.strip().upper()
+            scale = 1
+            if part.endswith("K"):
+                scale, part = 1024, part[:-1]
+            elif part.endswith("M"):
+                scale, part = 1024 * 1024, part[:-1]
+            values.append(int(part) * scale)
+        if len(values) != 6 or [v for v in values
+                                if v < 1024 or v > 256 * 1024 * 1024]:
+            raise ValueError("expected six sizes between 1 KiB and 256 MiB")
+        return tuple(values), ""
+    except Exception as exc:
+        return TABLE7_BUFFER_TIERS, "BLAKE3_BUFFER_TIERS ignored (%s); Table 7 used" % exc
+
+
+BUFFER_TIERS, BUFFER_TIERS_ERROR = _parse_buffer_tiers(
+    os.environ.get("BLAKE3_BUFFER_TIERS", ""))
+
+# Autopsy transfer cap (Chapter 4 finding): reading Autopsy content through
+# JNI and sending it to the engine was slower with 2-16 MiB blocks than with
+# 1 MiB blocks, so data streamed from Autopsy is sent in blocks of at most
+# 1 MiB. The engine's own read buffer still follows Table 7.
+# BLAKE3_STREAM_BUFFER_CAP=0 sends full Table 7 blocks (testing only).
+STREAM_BUFFER_CAP = _environment_integer(
+    "BLAKE3_STREAM_BUFFER_CAP", 1024 * 1024, minimum=0)
+
+def _tier_size_text(size):
+    if size >= 1024 * 1024 and size % (1024 * 1024) == 0:
+        return "%d MiB" % (size // (1024 * 1024))
+    if size % 1024 == 0:
+        return "%d KiB" % (size // 1024)
+    return "%d bytes" % size
+
+
+def _describe_buffer_tiers(tiers=None):
+    """Same wording as optimized_blake3.describe_buffer_tiers (main_app.py)."""
+    tiers = tuple(BUFFER_TIERS if tiers is None else tiers)
+    if tiers == TABLE7_BUFFER_TIERS:
+        return "Table 7: 64 KiB to 16 MiB"
+    return "BLAKE3_BUFFER_TIERS override, not Table 7: " + " / ".join(
+        [_tier_size_text(value) for value in tiers])
+
+
+def _buffer_tiers_csv_value():
+    if tuple(BUFFER_TIERS) == TABLE7_BUFFER_TIERS:
+        value = "table7"
+    else:
+        value = " ".join([str(size) for size in BUFFER_TIERS])
+    if STREAM_BUFFER_CAP:
+        value += " cap%d" % STREAM_BUFFER_CAP
+    return value
 
 # ── Thesis Table 8: configurations selectable per ingest job ─────────────────
 CONFIGURATIONS = {
@@ -171,12 +273,54 @@ AUTOPSY_TRIAL_COLUMNS = (
     "evidence_status", "evidence_ms", "evidence_throughput_mib_s",
     "evidence_cpu_percent", "evidence_peak_rss_mib",
     "physical_cores", "module_version", "engine_sha256",
+    # Added in 5.1.0 (new columns start a new versioned CSV file, see
+    # _append_trial_rows): "table7" unless BLAKE3_BUFFER_TIERS was set, so
+    # tuning runs can never be pooled with Table 7 trials by accident.
+    "buffer_tiers",
 )
 
 
 def _transfer_buffer(size_bytes, adaptive=True):
-    """Bytes read from Autopsy per write to the engine (Table 7 or fixed 1 MiB)."""
-    return _adaptive_buffer(size_bytes) if adaptive else FIXED_TRANSFER_BYTES
+    """Bytes read from Autopsy per write to the engine.
+
+    Fixed 1 MiB for non-adaptive configurations; otherwise the Table 7 tier,
+    capped at STREAM_BUFFER_CAP for data streamed from Autopsy.
+    """
+    if not adaptive:
+        return FIXED_TRANSFER_BYTES
+    tier = _adaptive_buffer(size_bytes)
+    return min(tier, STREAM_BUFFER_CAP) if STREAM_BUFFER_CAP else tier
+
+
+def _uses_read_ahead(size_bytes, adaptive_transfer):
+    """Read-ahead applies only to the adaptive buffer (C1, C4) on large inputs."""
+    return bool(READ_AHEAD and adaptive_transfer and int(size_bytes) >= _SMALL_FILE_LIMIT)
+
+
+class _Cancelled(Exception):
+    def __init__(self, offset):
+        Exception.__init__(self, "CANCELLED")
+        self.offset = offset
+
+
+def _warm_content(sidecar, content, size_bytes):
+    """Untimed read of one file so its timed request starts from a warm cache.
+
+    Never raises: a failed warm-up only means the timed read is cold.
+    """
+    if not FILE_CACHE_WARMUP or int(size_bytes) <= 0:
+        return False
+    buffer = sidecar._buffer(FIXED_TRANSFER_BYTES)
+    offset = 0
+    try:
+        while offset < size_bytes:
+            count = content.read(buffer, offset, min(len(buffer), size_bytes - offset))
+            if count <= 0:
+                break
+            offset += count
+    except Exception:
+        return False
+    return True
 
 
 def _normalize_configuration(value):
@@ -311,6 +455,7 @@ def _run_summaries(stats, readable_counter):
                                    for r in source_rows] or [0]) or "",
             "module_version": MODULE_VERSION,
             "engine_sha256": stats.get("engine_sha256", ""),
+            "buffer_tiers": _buffer_tiers_csv_value(),
         })
     return summaries
 
@@ -587,19 +732,19 @@ def _adaptive_buffer(size_bytes):
 
     Adjacent tiers differ by at most 4\u00d7, eliminating the previous 8\u00d7 jump at
     the old 16 MiB boundary.  Values are kept in sync with the sidecar via the
-    shared BLAKE3_SMALL_FILE_LIMIT environment variable.
+    shared BLAKE3_SMALL_FILE_LIMIT and BLAKE3_BUFFER_TIERS environment variables.
     """
     if size_bytes < 512 * 1024:
-        return 64 * 1024
+        return BUFFER_TIERS[0]
     if size_bytes < 4 * 1024 * 1024:
-        return 256 * 1024
+        return BUFFER_TIERS[1]
     if size_bytes < _SMALL_FILE_LIMIT:
-        return 512 * 1024
+        return BUFFER_TIERS[2]
     if size_bytes < 128 * 1024 * 1024:
-        return 2 * 1024 * 1024
+        return BUFFER_TIERS[3]
     if size_bytes < 1024 * 1024 * 1024:
-        return 8 * 1024 * 1024
-    return 16 * 1024 * 1024
+        return BUFFER_TIERS[4]
+    return BUFFER_TIERS[5]
 
 
 def _valid_digest(value, expected_length=64):
@@ -650,11 +795,38 @@ class _Sidecar(object):
         self.output = None
         self.input = None
         self.restart_count = 0
+        # Transfer buffers by size, allocated once per engine connection and
+        # refilled for every request (the engine side already does the same;
+        # thesis Section 3.4 describes a buffer that is allocated once).
+        self._buffers = {}
+        # Read-ahead buffers by size (READ_AHEAD_DEPTH each), allocated once.
+        self._ahead_buffers = {}
         self._start()
 
+    def _buffer(self, size):
+        size = max(1, int(size))
+        buffer = self._buffers.get(size)
+        if buffer is None:
+            buffer = zeros(size, 'b')
+            self._buffers[size] = buffer
+        return buffer
+
     def _start(self):
-        builder = ProcessBuilder([self.path, "--server"])
-        builder.redirectErrorStream(False)
+        command = [self.path, "--server"]
+        # Test switch: cap the engine's native threads for this ingest job.
+        # Uses the engine's existing --threads option, so no rebuild is needed.
+        if STREAM_THREADS:
+            command += ["--threads", str(STREAM_THREADS)]
+        builder = ProcessBuilder(command)
+        # Nothing reads the engine's stderr and a Windows pipe holds only a few
+        # KiB, so an engine writing warnings there would block mid-request.
+        # Send it to a log file instead (ProcessBuilder.Redirect, Java 7+).
+        try:
+            log_path = os.path.join(str(System.getProperty("java.io.tmpdir")),
+                                    "blake3_engine_stderr.log")
+            builder.redirectError(ProcessBuilder.Redirect.appendTo(JFile(log_path)))
+        except Exception:
+            builder.redirectErrorStream(False)
         self.process = builder.start()
         self.output = self.process.getOutputStream()
         self.input = BufferedReader(InputStreamReader(self.process.getInputStream()))
@@ -724,7 +896,6 @@ class _Sidecar(object):
             adaptive_transfer=True):
         size_bytes = int(size_bytes)
         chunk_size = _transfer_buffer(size_bytes, adaptive_transfer)
-        buffer = zeros(chunk_size, 'b')
         request = json.dumps({
             "size": size_bytes,
             "profile": str(profile),
@@ -733,23 +904,30 @@ class _Sidecar(object):
         offset = 0
         try:
             self.output.write(header)
-            while offset < size_bytes:
-                if context is not None:
-                    try:
-                        if context.isJobCancelled():
-                            return self._failed_request(
-                                offset, "CANCELLED", _recover
-                            )
-                    except Exception:
-                        pass
-                requested = min(chunk_size, size_bytes - offset)
-                count = content.read(buffer, offset, requested)
-                if count <= 0:
-                    break
-                self.output.write(buffer, 0, count)
-                offset += count
-                if progress is not None:
-                    progress(offset, size_bytes)
+            if _uses_read_ahead(size_bytes, adaptive_transfer):
+                offset = self._send_read_ahead(
+                    content, size_bytes, chunk_size, context, progress)
+            else:
+                buffer = self._buffer(chunk_size)
+                while offset < size_bytes:
+                    if context is not None:
+                        try:
+                            if context.isJobCancelled():
+                                return self._failed_request(
+                                    offset, "CANCELLED", _recover
+                                )
+                        except Exception:
+                            pass
+                    requested = min(chunk_size, size_bytes - offset)
+                    count = content.read(buffer, offset, requested)
+                    if count <= 0:
+                        break
+                    self.output.write(buffer, 0, count)
+                    offset += count
+                    if progress is not None:
+                        progress(offset, size_bytes)
+        except _Cancelled as cancelled:
+            return self._failed_request(cancelled.offset, "CANCELLED", _recover)
         except Exception as exc:
             return self._failed_request(
                 offset, "AUTOPSY_STREAM_IO_ERROR: " + str(exc), _recover
@@ -773,6 +951,72 @@ class _Sidecar(object):
             return offset, json.loads(str(line)), None
         except Exception:
             return self._failed_request(offset, "INVALID_ENGINE_RESPONSE", _recover)
+
+    def _send_read_ahead(self, content, size_bytes, chunk_size, context, progress):
+        """Write chunks to the engine while a helper thread reads the next ones.
+
+        Chunks are written strictly in order, so the bytes the engine sees (and
+        the digest) are identical to the sequential path. Returns the number of
+        bytes sent; fewer than size_bytes means Autopsy returned a short read.
+        """
+        buffers = self._ahead_buffers.get(chunk_size)
+        if buffers is None:
+            buffers = [zeros(chunk_size, 'b') for _ in range(READ_AHEAD_DEPTH)]
+            self._ahead_buffers[chunk_size] = buffers
+        free = Queue.Queue()
+        full = Queue.Queue()
+        for buffer in buffers:
+            free.put(buffer)
+        stop = threading.Event()
+
+        def reader():
+            offset = 0
+            try:
+                while offset < size_bytes and not stop.isSet():
+                    buffer = free.get()
+                    if buffer is None:
+                        return
+                    count = content.read(buffer, offset, min(chunk_size, size_bytes - offset))
+                    if count <= 0:
+                        break
+                    full.put(("data", buffer, count))
+                    offset += count
+                full.put(("end", None, 0))
+            except Exception as exc:
+                full.put(("error", str(exc), 0))
+
+        worker = threading.Thread(target=reader, name="blake3-read-ahead")
+        worker.setDaemon(True)
+        worker.start()
+        sent = 0
+        try:
+            while True:
+                kind, item, count = full.get()
+                if kind == "end":
+                    break
+                if kind == "error":
+                    raise IOError(item)
+                if context is not None:
+                    try:
+                        cancelled = context.isJobCancelled()
+                    except Exception:
+                        cancelled = False
+                    if cancelled:
+                        raise _Cancelled(sent)
+                self.output.write(item, 0, count)
+                sent += count
+                free.put(item)
+                if progress is not None:
+                    progress(sent, size_bytes)
+        finally:
+            stop.set()
+            free.put(None)
+            worker.join(5.0)
+            if worker.isAlive():
+                # The reader is still inside content.read(); never hand its
+                # buffers to the next request.
+                self._ahead_buffers.pop(chunk_size, None)
+        return sent
 
     def self_test(self):
         count, result, error = self.hash_content(_EmptyContent(), 0)
@@ -895,7 +1139,7 @@ class _Sidecar(object):
         for (content, size_bytes, profile) in items:
             size_bytes = int(size_bytes)
             chunk_size = _transfer_buffer(size_bytes, adaptive_transfer)
-            buffer = zeros(chunk_size, 'b')
+            buffer = self._buffer(chunk_size)
             offset = 0
             item_error = None
 
@@ -994,6 +1238,8 @@ class _Sidecar(object):
 
     def close(self):
         self._stop()
+        self._buffers = {}
+        self._ahead_buffers = {}
 
 
 class _EmptyContent(object):
@@ -1267,6 +1513,7 @@ def _hash_one(
             (float(size_bytes) / (1024.0 * 1024.0)) / (elapsed_ms / 1000.0), 3
         ) if elapsed_ms > 0.0 else 0.0,
         "transfer_buffer": _transfer_buffer(size_bytes, adaptive_transfer),
+        "read_ahead": _uses_read_ahead(size_bytes, adaptive_transfer),
     }
     try:
         base["object_id"] = int(content.getId())
@@ -1571,6 +1818,15 @@ def _startup_module(module, context):
         stats["trial_block"] = job_settings["trial_block"]
         stats["verification_passes"] = bool(module.verification)
         stats["ingest_threads"] = _ingest_thread_count()
+        stats["buffer_tiers"] = list(BUFFER_TIERS)
+        stats["read_ahead"] = bool(READ_AHEAD)
+        stats["file_cache_warmup"] = bool(FILE_CACHE_WARMUP)
+        stats["stream_buffer_cap"] = STREAM_BUFFER_CAP
+        warn_tiers = bool(BUFFER_TIERS_ERROR) and not stats.get("buffer_tiers_warned")
+        stats["buffer_tiers_warned"] = bool(stats.get("buffer_tiers_warned") or warn_tiers)
+    if warn_tiers:
+        module.services.postMessage(IngestMessage.createMessage(
+            IngestMessage.MessageType.WARNING, MODULE_NAME, BUFFER_TIERS_ERROR))
     _instance_started(module.job_id)
 
 
@@ -1592,11 +1848,15 @@ class BLAKE3FileIngestModule(FileIngestModule):
         self._batch_queue = []
         # Rows waiting for the verification passes that run after hashing.
         self._deferred = []
+        # Files queued by process() and hashed in shutDown(), so the evaluated
+        # pass and the verification passes run in the same phase of the job.
+        self._pending_files = []
 
     def startUp(self, context):
         _startup_module(self, context)
         self._batch_queue = []
         self._deferred = []
+        self._pending_files = []
 
     def process(self, file_obj):
         try:
@@ -1630,26 +1890,10 @@ class BLAKE3FileIngestModule(FileIngestModule):
                 })
                 return IngestModule.ProcessResult.OK
 
-            size_bytes = int(file_obj.getSize())
-
-            # Files of 32 MiB and above are sent individually so the engine can
-            # apply multithreaded hashing; without batching (C0, C1, C3, R1,
-            # R2) every file is one request.
-            if not self.config["batching"] or size_bytes >= BATCH_MAX_BYTES:
-                row = _hash_one(
-                    self.sidecar, file_obj, size_bytes, self.context, "File",
-                    profile=self.config["profile"],
-                    adaptive_transfer=self.config["adaptive_buffer"],
-                )
-                self._post_file_row(row, file_obj)
-                return IngestModule.ProcessResult.OK
-
-            # C2/C4: accumulate files below 32 MiB into the batch queue.
-            self._batch_queue.append(file_obj)
-            if len(self._batch_queue) >= BATCH_WINDOW:
-                pending = self._batch_queue
-                self._batch_queue = []
-                self._flush_batch(pending)
+            # Hashed in shutDown() (_hash_pending_files), right before the
+            # verification passes, so every pass runs in the same phase of
+            # the ingest job and their times are comparable.
+            self._pending_files.append(file_obj)
 
         except Exception as exc:
             _record_for(self, {
@@ -1670,6 +1914,7 @@ class BLAKE3FileIngestModule(FileIngestModule):
             (f, int(f.getSize()), profile)
             for f in pending
         ]
+        warmed = [_warm_content(self.sidecar, f, int(f.getSize())) for f in pending]
         batch_started_ns = System.nanoTime()
         batch_results = self.sidecar.hash_batch(
             items, context=self.context, adaptive_transfer=adaptive)
@@ -1712,9 +1957,12 @@ class BLAKE3FileIngestModule(FileIngestModule):
                 "end_to_end_elapsed_ms": round(item_elapsed_ms, 3),
                 "throughput_mb_s": round(item_throughput, 3),
                 "transfer_buffer": _transfer_buffer(size_bytes, adaptive),
+                "read_ahead": False,
                 "batch_mode": True,
                 "batch_elapsed_ms": round(batch_elapsed_ms, 3),
                 "batch_item_count": len(batch_results),
+                "cache_control": ("untimed warm-up read" if all(warmed)
+                                  else "no warm-up read"),
             }
             try:
                 base["object_id"] = int(file_obj.getId())
@@ -1832,19 +2080,67 @@ class BLAKE3FileIngestModule(FileIngestModule):
             for row, file_obj in deferred:
                 self._finish_file_row(row, file_obj)
 
-    def shutDown(self):
-        # Flush any partial batch before the verification passes and before
-        # the engine process is closed.
-        if self._batch_queue:
-            remaining = self._batch_queue
-            self._batch_queue = []
+    def _hash_pending_files(self):
+        """Evaluated pass over every queued file (Table 7/8 policy)."""
+        pending, self._pending_files = self._pending_files, []
+        for file_obj in pending:
             try:
-                self._flush_batch(remaining)
+                if self.context is not None and self.context.isJobCancelled():
+                    break
             except Exception:
                 pass
-        if self._deferred:
-            self._run_verification_passes()
-        _shutdown_module(self)
+            try:
+                size_bytes = int(file_obj.getSize())
+                # Files of 32 MiB and above are sent individually; without
+                # batching (C0, C1, C3, R1, R2) every file is one request.
+                if not self.config["batching"] or size_bytes >= BATCH_MAX_BYTES:
+                    warmed = _warm_content(self.sidecar, file_obj, size_bytes)
+                    row = _hash_one(
+                        self.sidecar, file_obj, size_bytes, self.context, "File",
+                        profile=self.config["profile"],
+                        adaptive_transfer=self.config["adaptive_buffer"],
+                    )
+                    row["cache_control"] = ("untimed warm-up read" if warmed
+                                            else "no warm-up read")
+                    self._post_file_row(row, file_obj)
+                    continue
+                # C2/C4: files below 32 MiB go into the batch queue.
+                self._batch_queue.append(file_obj)
+                if len(self._batch_queue) >= BATCH_WINDOW:
+                    batch, self._batch_queue = self._batch_queue, []
+                    self._flush_batch(batch)
+            except Exception as exc:
+                _record_for(self, {
+                    "status": "error",
+                    "name": _safe_name(file_obj),
+                    "source_kind": "File",
+                    "category": _category(_safe_name(file_obj)),
+                    "size_bytes": int(file_obj.getSize()),
+                    "error": str(exc),
+                })
+        if self._batch_queue:
+            batch, self._batch_queue = self._batch_queue, []
+            try:
+                self._flush_batch(batch)
+            except Exception as exc:
+                for file_obj in batch:
+                    _record_for(self, {
+                        "status": "error",
+                        "name": _safe_name(file_obj),
+                        "source_kind": "File",
+                        "category": _category(_safe_name(file_obj)),
+                        "size_bytes": int(file_obj.getSize()),
+                        "error": "BATCH_FAILED: " + str(exc),
+                    })
+
+    def shutDown(self):
+        try:
+            # Evaluated pass, then the verification passes, back to back.
+            self._hash_pending_files()
+            if self._deferred:
+                self._run_verification_passes()
+        finally:
+            _shutdown_module(self)
 
 
 class BLAKE3DataSourceIngestModule(DataSourceIngestModule):
@@ -1876,6 +2172,9 @@ class BLAKE3DataSourceIngestModule(DataSourceIngestModule):
             phase_count = (2 if EVIDENCE_CACHE_WARMUP else 1) + verification_count
 
             def phase_progress(phase_index):
+                # One progress_bar update per percent, not per transfer chunk.
+                last = [-1]
+
                 def progress(done, total):
                     if total:
                         try:
@@ -1884,7 +2183,10 @@ class BLAKE3DataSourceIngestModule(DataSourceIngestModule):
                                 ((float(phase_index) + fraction) / float(phase_count))
                                 * 100.0
                             )
-                            progress_bar.progress(min(100, max(0, percent)))
+                            percent = min(100, max(0, percent))
+                            if percent != last[0]:
+                                last[0] = percent
+                                progress_bar.progress(percent)
                         except Exception:
                             pass
                 return progress
@@ -2406,13 +2708,21 @@ def _configuration_description(code):
     configuration = CONFIGURATIONS[_normalize_configuration(code)]
     if configuration["algorithm"] != "BLAKE3":
         return "%s with a fixed 1 MiB buffer, one request per file" % configuration["algorithm"]
-    buffer_text = ("adaptive input buffer (Table 7: 64 KiB to 16 MiB by file size)"
+    limit_text = _tier_size_text(_SMALL_FILE_LIMIT)
+    buffer_text = ("adaptive input buffer (%s by file size)" % _describe_buffer_tiers()
                    if configuration["adaptive_buffer"] else "fixed 1 MiB input buffer")
-    batch_text = ("files below 32 MiB batched up to %d per request" % BATCH_WINDOW
+    if configuration["adaptive_buffer"] and STREAM_BUFFER_CAP:
+        buffer_text += ", sent from Autopsy in blocks of at most %s" % (
+            _tier_size_text(STREAM_BUFFER_CAP))
+    if configuration["adaptive_buffer"] and READ_AHEAD:
+        buffer_text += ", read ahead on a second thread for inputs of %s and above" % limit_text
+    batch_text = ("files below %s batched up to %d per request" % (limit_text, BATCH_WINDOW)
                   if configuration["batching"] else "one request per file")
-    thread_text = ("physical-core threads for files of 32 MiB and above"
+    thread_text = ("physical-core threads for files of %s and above" % limit_text
                    if configuration["profile"] in ("blake3_threads_only", "blake3_optimized")
                    else "one hashing thread")
+    if STREAM_THREADS and configuration["profile"] in ("blake3_threads_only", "blake3_optimized"):
+        thread_text += " (capped at %d by BLAKE3_STREAM_THREADS)" % STREAM_THREADS
     return "; ".join([buffer_text, batch_text, thread_text])
 
 
@@ -2443,6 +2753,30 @@ def _generate_report(job_id):
         evidence = evidence_rows[-1] if evidence_rows else {}
         file_rows = [row for row in rows if row.get("source_kind") == "File"]
         successful_files = [row for row in file_rows if row.get("status") == "ok"]
+        # Engine read buffer (chunk_size, reported by the engine) against the
+        # module's transfer buffer: both come from the same tier table, so any
+        # difference means the engine and module were configured differently.
+        buffer_checked = 0
+        buffer_mismatches = 0
+        for row in successful_files + ([evidence] if evidence.get("status") == "ok" else []):
+            engine_chunk = _number(row.get("chunk_size"))
+            if configuration["adaptive_buffer"]:
+                expected_chunk = _adaptive_buffer(int(row.get("size_bytes", 0) or 0))
+            else:
+                expected_chunk = _number(row.get("transfer_buffer"))
+            if engine_chunk is None or expected_chunk is None:
+                continue
+            buffer_checked += 1
+            if int(engine_chunk) != int(expected_chunk):
+                buffer_mismatches += 1
+        stats["buffer_agreement"] = {"checked": buffer_checked, "mismatches": buffer_mismatches}
+        cap_text = (
+            "; Autopsy-to-engine transfer blocks capped at %s" % _tier_size_text(STREAM_BUFFER_CAP)
+            if STREAM_BUFFER_CAP and configuration["adaptive_buffer"] else "")
+        buffer_tiers_text = (
+            "%s (engine read buffer)%s; engine buffers matched the tier table on %d of %d hashed items"
+            % (_describe_buffer_tiers(), cap_text,
+               buffer_checked - buffer_mismatches, buffer_checked))
         error_files = [row for row in file_rows if row.get("status") == "error"]
         skipped_files = [row for row in file_rows if row.get("status") == "skipped"]
 
@@ -2455,14 +2789,6 @@ def _generate_report(job_id):
             if file_elapsed_ms > 0.0 else 0.0
         )
 
-        # ------------------------------------------------------------------
-        # Per-algorithm job totals: every file that algorithm hashed, plus
-        # the evidence-source pass when that algorithm also completed on the
-        # evidence source. Computed identically for all five algorithms so
-        # "total job time" is directly comparable, and the Executive Summary
-        # figure below uses the exact same numbers as the Speed Comparison
-        # table (they are the same measurement, not two different ones).
-        # ------------------------------------------------------------------
         # Readable files and the complete evidence source are evaluated
         # separately (Section 1.5), so these totals cover files only; the
         # evidence source has its own section.
@@ -2555,9 +2881,6 @@ def _generate_report(job_id):
             if row.get("baseline_blake3_status") == "ok"
         ])
 
-        # -- Executive-summary "top line" stats, using the same totals that
-        # -- drive the Speed Comparison table below, so the two numbers can
-        # -- never disagree.
         self_test_raw = str(stats.get("self_test", "NOT RUN"))
         self_test_passed = self_test_raw.startswith("PASSED")
         self_test_class = "is-good" if self_test_passed else "is-bad"
@@ -2613,9 +2936,6 @@ def _generate_report(job_id):
             return digest + '<br><span class="badge badge-amber">AUTOPSY N/A</span>'
 
         for row in file_rows:
-            # One malformed row (batch-mode or otherwise) must drop out of
-            # the audit log with a visible marker, not blank the report for
-            # every other file that hashed cleanly.
             try:
                 if row.get("baseline_blake3_matches") is True:
                     baseline_match = '<span class="badge badge-green">MATCH</span>'
@@ -2659,90 +2979,6 @@ def _generate_report(job_id):
                     "<tr><td>%s</td><td colspan='12'>Row unavailable: %s</td></tr>"
                     % (_escape(row.get("name", "(unnamed)")), _escape(str(exc)))
                 )
-
-        def _file_algorithm_total_row(label, prefix, primary=False):
-            # Isolated in its own try/except: a bad or unexpected value on any
-            # single row (batch-mode or otherwise) must degrade this one row
-            # to an error placeholder, never abort report generation for
-            # every other algorithm and the rest of the page.
-            try:
-                algorithm_rows = _algorithm_rows(file_rows, prefix)
-                if not algorithm_rows:
-                    return ""
-                if prefix == "optimized":
-                    elapsed_key = "end_to_end_elapsed_ms"
-                    cpu_key = "cpu_utilization_percent"
-                    samples_key = "cpu_samples"
-                    rss_key = "peak_rss_mb"
-                else:
-                    elapsed_key = prefix + "_elapsed_ms"
-                    cpu_key = prefix + "_cpu_utilization_percent"
-                    samples_key = prefix + "_cpu_samples"
-                    rss_key = prefix + "_peak_rss_mb"
-                total_bytes = sum([
-                    int(row.get("size_bytes", 0)) for row in algorithm_rows
-                ])
-                total_elapsed = sum([
-                    _numeric(row, elapsed_key) or 0.0 for row in algorithm_rows
-                ])
-                throughput = (
-                    (float(total_bytes) / (1024.0 * 1024.0))
-                    / (total_elapsed / 1000.0)
-                    if total_elapsed > 0.0 else 0.0
-                )
-                cpu_mean = _run_cpu_mean(algorithm_rows, cpu_key, samples_key)[0]
-                rss_values = [
-                    value for value in [_numeric(row, rss_key) for row in algorithm_rows]
-                    if value is not None
-                ]
-                batch_count = len([
-                    row for row in algorithm_rows if row.get("batch_mode")
-                ])
-                label_html = _escape(label)
-                if batch_count:
-                    # Forensic transparency: these rows' timing is a
-                    # proportional estimate distributed across one batched
-                    # IPC round trip (see _flush_batch), not individually
-                    # measured. Flag it on the total row so nobody mistakes
-                    # it for a direct per-file measurement.
-                    label_html += (
-                        ' <span class="badge badge-amber" title="Timing for '
-                        '%d of %d files is distributed across a batched IPC '
-                        'round trip, not individually measured">BATCH-EST</span>'
-                        % (batch_count, len(algorithm_rows))
-                    )
-                row_class = " class='primary-row'" if primary else ""
-                return (
-                    "<tr%s><td class='total-algorithm'>%s</td>"
-                    "<td class='num'><strong>%d</strong></td>"
-                    "<td class='num'><strong>%s</strong></td>"
-                    "<td class='num'><strong>%s</strong></td>"
-                    "<td class='num'><strong>%s</strong></td>"
-                    "<td class='num'><strong>%s</strong></td>"
-                    "<td class='num'><strong>%s</strong></td></tr>" % (
-                        row_class,
-                        label_html,
-                        len(algorithm_rows),
-                        total_bytes,
-                        _escape(_format_seconds(total_elapsed)),
-                        _escape(_format_rate(throughput)),
-                        ("%.2f %%" % cpu_mean) if cpu_mean is not None else "N/A",
-                        _format_mib(max(rss_values)) if rss_values else "N/A",
-                    )
-                )
-            except Exception as exc:
-                return (
-                    "<tr><td class='total-algorithm'>%s</td>"
-                    "<td class='num' colspan='5'>Totals unavailable: %s</td></tr>"
-                    % (_escape(label), _escape(str(exc)))
-                )
-
-        total_rows_html = "".join([
-            _file_algorithm_total_row(primary_label, "optimized", True),
-            _file_algorithm_total_row("Baseline BLAKE3 (verification)", "baseline_blake3"),
-            _file_algorithm_total_row("SHA-256 (verification)", "sha256"),
-            _file_algorithm_total_row("MD5 (verification)", "md5"),
-        ])
 
         category_rows = []
         for category in sorted(category_counts.keys()):
@@ -2816,9 +3052,14 @@ def _generate_report(job_id):
             speed_comparison_note = (
                 "Single-run view: the evaluated configuration against the verification "
                 "passes over the same readable files (files only; the evidence source is "
-                "reported separately). The verification passes run after hashing and may "
-                "read from a warmer file cache. The controlled comparison of C0-C4 uses "
-                "separate runs recorded in the trials CSV (30 trials per configuration)."
+                "reported separately). %s The controlled comparison of C0-C4 uses separate "
+                "runs recorded in the trials CSV (30 trials per configuration)."
+                % ("All passes run in the same phase of the ingest job: every file is hashed "
+                   "after Autopsy has queued all files, and the verification passes follow "
+                   "immediately. Each file was read once, untimed, before its evaluated "
+                   "request, so every pass starts from a warm cache." if FILE_CACHE_WARMUP else
+                   "The verification passes run after hashing and may read from a warmer "
+                   "file cache.")
             )
             per_file_log_note = (
                 "Every readable file, with its evaluated digest and the baseline BLAKE3, "
@@ -3129,6 +3370,7 @@ section{margin-top:22px}
 <div class="panel"><table class="table-kv">
 <tr><th>Configuration</th><td>%(primary_label)s</td></tr>
 <tr><th>Policy</th><td>%(configuration_description)s</td></tr>
+<tr><th>Buffer tiers</th><td>%(buffer_tiers_text)s</td></tr>
 <tr><th>Trial block</th><td>%(trial_block)s</td></tr>
 <tr><th>Autopsy file ingest threads</th><td>%(ingest_threads)s</td></tr>
 <tr><th>Verification passes</th><td>%(verification_text)s</td></tr>
@@ -3154,7 +3396,7 @@ section{margin-top:22px}
 <p class="section-note">Describes how the evaluated configuration was run.</p>
 <div class="panel"><table class="table-kv"><tr><th>SIMD dispatch</th><td>%(simd)s</td></tr><tr><th>Maximum native threads</th><td>%(threads)s</td></tr></table></div>
 </section>
-<section id="algorithm-comparison"><h2>Speed Comparison</h2><p class="section-note">%(speed_comparison_note)s</p><div class="panel"><table><thead><tr><th>Algorithm</th><th>Profile</th><th>Files</th><th>Total Time</th><th>Throughput</th><th>Avg CPU</th><th>Peak Memory</th><th>Relative Performance</th><th>Role</th></tr></thead><tbody>%(comparison_rows)s</tbody></table><div class="legend"><span><i class="dot-green"></i>Evaluated configuration faster</span><span><i class="dot-gray"></i>Equivalent performance</span><span><i class="dot-red"></i>Comparison algorithm faster</span></div></div></section>
+<section id="algorithm-comparison"><h2>Speed Comparison</h2><p class="section-note">%(speed_comparison_note)s</p><div class="panel"><table><thead><tr><th>Algorithm</th><th>Profile</th><th>Files</th><th>Total Time</th><th>Throughput</th><th>Avg CPU</th><th>Peak Memory</th><th>Single-run ratio (pass order differs)</th><th>Role</th></tr></thead><tbody>%(comparison_rows)s</tbody></table><div class="legend"><span><i class="dot-green"></i>Evaluated configuration faster</span><span><i class="dot-gray"></i>Equivalent performance</span><span><i class="dot-red"></i>Comparison algorithm faster</span></div></div></section>
 <section id="evidence-source"><h2>Evidence Source Result</h2><p class="section-note">Full-source digest for the complete evidence source, alongside the same independently computed reference algorithms.</p><div class="panel"><table><thead><tr><th>Algorithm</th><th>Role</th><th>Execution Time</th><th>Throughput</th><th>Digest</th></tr></thead><tbody><tr class="primary-row"><td class="algorithm">%(primary_label)s</td><td>Timed pass after the untimed warm-up</td><td>%(evidence_time)s</td><td>%(evidence_rate)s</td><td class="digest">%(evidence_digest)s</td></tr>%(evidence_reference_rows)s</tbody></table><table class="table-kv"><tr><th>SIMD dispatch</th><td>%(simd)s</td></tr><tr><th>Maximum native threads</th><td>%(threads)s</td></tr><tr><th>Engine CPU utilization</th><td>%(evidence_cpu)s</td></tr><tr><th>Engine peak memory</th><td>%(evidence_rss)s</td></tr></table></div></section>
 <section id="benchmark-scope"><h2>Benchmark Details</h2><p class="section-note">Raw counts and cumulative figures underlying the summary and speed comparison above.</p>
 <h3>Coverage</h3>
@@ -3210,14 +3452,12 @@ section{margin-top:22px}
             "case_name": _escape(case_name),
             "examiner": _escape(examiner),
             "generated": _escape(generated),
-            "build": _escape(MODULE_BUILD),
             "integrity_scope_text": integrity_scope_text,
             "speed_comparison_note": speed_comparison_note,
             "per_file_log_note": per_file_log_note,
             "evidence_status": _escape(evidence_status),
             "evidence_status_class": evidence_status_class,
             "evidence_status_detail": _escape(evidence_status_detail),
-            "display_rate": _escape(_format_rate(optimized_totals["throughput_mb_s"])),
             "total_time_display": _escape(_format_ms(optimized_totals["elapsed_ms"])),
             "hashing_speed_detail": hashing_speed_detail,
             "self_test_status": self_test_status,
@@ -3226,10 +3466,6 @@ section{margin-top:22px}
             "self_test_badge": self_test_badge,
             "issues_class": issues_class,
             "issues_detail": _escape(issues_detail),
-            "bytecount_main": bytecount_main,
-            "bytecount_detail": bytecount_detail,
-            "bytecount_badge": bytecount_badge,
-            "bytecount_main_class": bytecount_main_class,
             "warmup_main": warmup_main,
             "warmup_detail": warmup_detail,
             "warmup_badge": warmup_badge,
@@ -3242,7 +3478,6 @@ section{margin-top:22px}
             ),
             "baseline_count": integrity_comparisons,
             "threads": _cell(evidence, "threads_used", "N/A"),
-            "engine_sha256": _escape(stats.get("engine_sha256", "")),
             "simd": _cell(evidence, "simd_tier", "Native runtime dispatch"),
             "aggregate_rate": _escape(_format_rate(aggregate_rate)),
             "comparison_rows": comparison_rows_html,
@@ -3270,8 +3505,6 @@ section{margin-top:22px}
                 _format_mib(evidence_rss_numeric)
                 if evidence_rss_numeric is not None else "N/A"
             ),
-            "evidence_bytes_read": _cell(evidence, "bytes_read", "N/A"),
-            "evidence_bytes_expected": _cell(evidence, "size_bytes", "N/A"),
             "file_bytes": _escape(_format_bytes(file_bytes)),
             "file_time": _escape(_format_ms(file_elapsed_ms)),
             "file_time_seconds": _escape(_format_seconds(file_elapsed_ms)),
@@ -3285,6 +3518,7 @@ section{margin-top:22px}
             "detail_rows": "".join(detail_rows) if detail_rows else "<tr><td colspan='13'>No file rows recorded.</td></tr>",
             "primary_label": _escape(primary_label),
             "configuration_description": _escape(_configuration_description(code)),
+            "buffer_tiers_text": _escape(buffer_tiers_text),
             "trial_block": _escape(stats.get("trial_block", 0) or "0 (not a measured trial)"),
             "ingest_threads": _escape(stats.get("ingest_threads", "") or "unknown"),
             "verification_text": (
@@ -3298,9 +3532,6 @@ section{margin-top:22px}
                                  if run.get("digest_agreement_percent") not in ("", None)
                                  else "N/A (no baseline BLAKE3 comparison in this run)"),
             "trials_csv": _escape(trials_csv),
-            "total_rows": total_rows_html,
-            "module": _escape(MODULE_NAME),
-            "version": _escape(MODULE_VERSION),
         }
 
         stats["optimized_job_totals"] = optimized_totals
@@ -3341,10 +3572,6 @@ section{margin-top:22px}
         _show_report_popup(html_path)
         return html_path
     except Exception as exc:
-        # str(exc) alone is often just a bare key/attribute name and doesn't
-        # say where in the ~700-line report body it happened. Log the full
-        # traceback so a future failure is diagnosable from Autopsy's own
-        # logs (Help -> Open Log Folder) instead of guessing again.
         trace_text = traceback.format_exc()
         try:
             print("BLAKE3 styled report generation failed:\n" + trace_text)
@@ -3362,11 +3589,6 @@ section{margin-top:22px}
             )
         except Exception:
             pass
-        # Guaranteed fallback: the styled report has many moving parts (HTML
-        # template, per-algorithm totals, per-file table). The minimal report
-        # below only depends on the same flat "rows" list already recorded
-        # during ingest, so it succeeds independently of whatever broke above
-        # -- the job should never end with zero reports on disk.
         try:
             return _generate_report_minimal(job_id)
         except Exception as fallback_exc:

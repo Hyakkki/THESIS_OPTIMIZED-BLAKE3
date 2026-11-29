@@ -27,6 +27,7 @@ import csv
 import ctypes
 import functools
 import hashlib
+import io
 import json
 import mmap
 import os
@@ -57,6 +58,21 @@ except ImportError:  # Metrics still work, with a documented RSS fallback.
 
 MIB = 1024 * 1024
 
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    """Integer setting from the environment.
+
+    Same rules as blake3_ingest_module._environment_integer: an invalid value
+    falls back to the default, then the minimum is applied. The module and the
+    engine therefore always agree on BLAKE3_SMALL_FILE_LIMIT and
+    BLAKE3_BATCH_WINDOW.
+    """
+    try:
+        return max(minimum, int(os.environ.get(name, str(default))))
+    except ValueError:
+        return max(minimum, default)
+
+
 # ── Names: edit here to rename the tool or update the thesis title ─────────
 TOOL_SHORT_NAME = "Optimized BLAKE3"
 TOOL_SUBTITLE = "Forensic Toolkit"
@@ -67,7 +83,7 @@ THESIS_TITLE = ("Performance Optimization for BLAKE3 for Multi-Format File Hashi
 # benefit, so small files use a single thread.  Also controls the per-file
 # multithreading gate in select_policy() and policy_for_config().
 # Override with BLAKE3_SMALL_FILE_LIMIT (bytes) for testing.
-SMALL_FILE_LIMIT = int(os.environ.get("BLAKE3_SMALL_FILE_LIMIT", str(32 * MIB)))
+SMALL_FILE_LIMIT = _env_int("BLAKE3_SMALL_FILE_LIMIT", 32 * MIB)
 # Files at or above this size are hashed from a memory map (zero-copy, whole
 # file in one update) so BLAKE3's tree parallelism can use every core.
 MMAP_MIN_BYTES = SMALL_FILE_LIMIT
@@ -164,8 +180,13 @@ class FileSnapshot:
     complete: bool
 
 
+@functools.lru_cache(maxsize=1)
 def physical_cpu_count() -> int:
-    """Return physical cores when psutil can distinguish them."""
+    """Return physical cores when psutil can distinguish them.
+
+    Cached: psutil does not cache this, and it was called for every request
+    (policy selection and every result dictionary).
+    """
     if _psutil is not None:
         count = _psutil.cpu_count(logical=False)
         if count:
@@ -173,6 +194,7 @@ def physical_cpu_count() -> int:
     return max(1, int(os.cpu_count() or 1))
 
 
+@functools.lru_cache(maxsize=1)
 def logical_cpu_count() -> int:
     if _psutil is not None:
         count = _psutil.cpu_count(logical=True)
@@ -309,25 +331,80 @@ def benchmark_memory(
     )
 
 
+# Reusable buffer of each Table 7 size tier, in tier order:
+# <512 KiB, 512 KiB-<4 MiB, 4 MiB-<32 MiB, 32 MiB-<128 MiB, 128 MiB-<1 GiB, >=1 GiB.
+TABLE7_BUFFER_TIERS: Tuple[int, ...] = (64 * 1024, 256 * 1024, 512 * 1024,
+                                         2 * MIB, 8 * MIB, 16 * MIB)
+
+
+def parse_buffer_tiers(text: Optional[str]) -> Tuple[Tuple[int, ...], str]:
+    """Parse BLAKE3_BUFFER_TIERS: six sizes for the six Table 7 tiers.
+
+    Accepts bytes or K/M suffixes (binary units), e.g. "64K,256K,512K,1M,1M,1M".
+    Empty means Table 7. An invalid value falls back to Table 7 and returns a
+    message. The Autopsy module parses the same variable with the same rules
+    (blake3_ingest_module._parse_buffer_tiers), so engine and module agree.
+    Only the buffer size changes; digests are unaffected.
+    """
+    if not text or not str(text).strip():
+        return TABLE7_BUFFER_TIERS, ""
+    try:
+        values = []
+        for part in str(text).split(","):
+            part = part.strip().upper()
+            scale = 1
+            if part.endswith("K"):
+                scale, part = 1024, part[:-1]
+            elif part.endswith("M"):
+                scale, part = MIB, part[:-1]
+            values.append(int(part) * scale)
+        if len(values) != 6 or [v for v in values if v < 1024 or v > 256 * MIB]:
+            raise ValueError("expected six sizes between 1 KiB and 256 MiB")
+        return tuple(values), ""
+    except Exception as exc:
+        return TABLE7_BUFFER_TIERS, "BLAKE3_BUFFER_TIERS ignored (%s); Table 7 used" % exc
+
+
+BUFFER_TIERS, BUFFER_TIERS_ERROR = parse_buffer_tiers(os.environ.get("BLAKE3_BUFFER_TIERS", ""))
+
+
+def _tier_size_text(size: int) -> str:
+    if size >= MIB and size % MIB == 0:
+        return "%d MiB" % (size // MIB)
+    if size % 1024 == 0:
+        return "%d KiB" % (size // 1024)
+    return "%d bytes" % size
+
+
+def describe_buffer_tiers(tiers: Optional[Sequence[int]] = None) -> str:
+    """Short text for reports and the app (same wording as the Autopsy module)."""
+    tiers = tuple(BUFFER_TIERS if tiers is None else tiers)
+    if tiers == TABLE7_BUFFER_TIERS:
+        return "Table 7: 64 KiB to 16 MiB"
+    return "BLAKE3_BUFFER_TIERS override, not Table 7: " + " / ".join(
+        _tier_size_text(value) for value in tiers)
+
+
 def adaptive_chunk_size(size_bytes: int) -> int:
     """Reusable input-buffer size of Table 7 (thesis Chapter 3).
 
     BLAKE3's internal 1 KiB chunks are unaffected. Streamed input (the Autopsy
     path) is always read with this buffer; local large files may instead be
     memory-mapped (see MMAP_MIN_BYTES), in which case this size is used only
-    by the background-read fallback.
+    by the background-read fallback. The sizes come from BUFFER_TIERS (Table 7
+    unless BLAKE3_BUFFER_TIERS overrides them for a tuning experiment).
     """
     if size_bytes < 512 * 1024:          # below 512 KiB
-        return 64 * 1024
+        return BUFFER_TIERS[0]
     if size_bytes < 4 * MIB:             # 512 KiB to below 4 MiB
-        return 256 * 1024
+        return BUFFER_TIERS[1]
     if size_bytes < SMALL_FILE_LIMIT:    # 4 MiB to below 32 MiB
-        return 512 * 1024
+        return BUFFER_TIERS[2]
     if size_bytes < 128 * MIB:           # 32 MiB to below 128 MiB
-        return 2 * MIB
+        return BUFFER_TIERS[3]
     if size_bytes < 1024 * MIB:          # 128 MiB to below 1 GiB
-        return 8 * MIB
-    return 16 * MIB                      # 1 GiB and above
+        return BUFFER_TIERS[4]
+    return BUFFER_TIERS[5]               # 1 GiB and above
 
 
 def select_policy(
@@ -584,6 +661,11 @@ class _MetricSampler:
     sample, so a run shorter than one interval has n = 1.
     Equation 6: peak memory is the largest RSS sample.
 
+    Sampling is driven by one shared thread (_TICKER) instead of a new thread
+    per request; on the --server path that used to be one thread start/join
+    for every file, including every file of a batch. Samples within a run are
+    still at least SAMPLE_INTERVAL_S apart.
+
     With ``include_children=True`` CPU time and RSS cover the whole process
     tree, which is required when work is dispatched to worker processes.
     """
@@ -596,8 +678,6 @@ class _MetricSampler:
         self.wall_start_ns = 0
         self.cpu_start = 0.0
         self.peak_rss = 0
-        self._stop = threading.Event()
-        self._thread: Optional[threading.Thread] = None
         self._process = _psutil.Process(os.getpid()) if enabled and _psutil else None
         if self.include_children and self._process is None:
             self._process = _psutil.Process(os.getpid())
@@ -606,6 +686,8 @@ class _MetricSampler:
         self._last_cpu = 0.0
         self._sample_lock = threading.Lock()
         self._logical = logical_cpu_count()
+        self._attached = False
+        self._finished = False
 
     def _tree(self) -> List[Any]:
         assert self._process is not None
@@ -650,13 +732,15 @@ class _MetricSampler:
         self._last_wall_ns = self.wall_start_ns
         self._last_cpu = self.cpu_start
         if self._process is not None and self.enabled:
-            self._thread = threading.Thread(target=self._sample, daemon=True)
-            self._thread.start()
+            _TICKER.attach(self)
+            self._attached = True
         return self
 
-    def _take_cpu_sample(self) -> None:
+    def _take_cpu_sample(self, final: bool = False) -> None:
         """Record u_i for the interval since the previous sample (Eq. 5)."""
         with self._sample_lock:
+            if self._finished:
+                return
             wall_ns = time.perf_counter_ns()
             cpu = self._cpu_now()
             interval_s = (wall_ns - self._last_wall_ns) / 1e9
@@ -667,22 +751,30 @@ class _MetricSampler:
                 # than every logical processor, hence the clamp.
                 self._samples.append(min(100.0, 100.0 * used / interval_s / self._logical))
             self._last_wall_ns, self._last_cpu = wall_ns, cpu
+            if final:
+                self._finished = True
 
-    def _sample(self) -> None:
-        assert self._process is not None
-        while not self._stop.wait(self.SAMPLE_INTERVAL_S):
-            try:
-                self.peak_rss = max(self.peak_rss, self._rss_now())
-                self._take_cpu_sample()
-            except Exception:
-                return
+    def _tick(self) -> None:
+        """Called by the shared ticker; at most one sample per SAMPLE_INTERVAL_S."""
+        if self._finished:
+            return
+        if time.perf_counter_ns() - self._last_wall_ns < self.SAMPLE_INTERVAL_S * 1e9:
+            return
+        try:
+            self.peak_rss = max(self.peak_rss, self._rss_now())
+            self._take_cpu_sample()
+        except Exception:
+            pass
+
+    def _detach(self) -> None:
+        if self._attached:
+            _TICKER.detach(self)
+            self._attached = False
 
     def finish(self) -> Tuple[float, Optional[float], Optional[float], Optional[float]]:
         elapsed_s = max(0.0, (time.perf_counter_ns() - self.wall_start_ns) / 1e9)
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=0.1)
-        self._take_cpu_sample()  # the final (possibly partial) interval
+        self._detach()
+        self._take_cpu_sample(final=True)  # the final (possibly partial) interval
         if self._process is not None:
             try:
                 self.peak_rss = max(self.peak_rss, self._rss_now())
@@ -711,9 +803,45 @@ class _MetricSampler:
         return round(self.peak_rss / MIB, 3) if self.peak_rss else None
 
     def __exit__(self, exc_type, exc, traceback) -> None:
-        self._stop.set()
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=0.1)
+        self._detach()
+
+
+class _SampleTicker:
+    """One long-lived daemon thread that samples every active _MetricSampler."""
+
+    def __init__(self, interval_s: float) -> None:
+        self.interval_s = interval_s
+        self._lock = threading.Lock()
+        self._active: List[_MetricSampler] = []
+        self._wake = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def attach(self, sampler: _MetricSampler) -> None:
+        with self._lock:
+            self._active.append(sampler)
+            self._wake.set()
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, name="blake3-metrics",
+                                                daemon=True)
+                self._thread.start()
+
+    def detach(self, sampler: _MetricSampler) -> None:
+        with self._lock:
+            self._active = [s for s in self._active if s is not sampler]
+
+    def _run(self) -> None:
+        while True:
+            self._wake.wait()
+            time.sleep(self.interval_s / 2)
+            with self._lock:
+                active = list(self._active)
+                if not active:
+                    self._wake.clear()
+            for sampler in active:
+                sampler._tick()
+
+
+_TICKER = _SampleTicker(_MetricSampler.SAMPLE_INTERVAL_S)
 
 
 def _result(
@@ -1310,7 +1438,8 @@ def hash_file_reference(
 # Worker pool for everyday small-file hashing (Hash Files page)
 # ─────────────────────────────────────────────────────────────────────────────
 
-DEFAULT_BATCH_SIZE = 32
+# Same variable and default as BATCH_WINDOW and the Autopsy module.
+DEFAULT_BATCH_SIZE = _env_int("BLAKE3_BATCH_WINDOW", 32)
 
 
 def _worker_ready() -> int:
@@ -1503,12 +1632,42 @@ TABLE8_CONFIGURATIONS: Tuple[Dict[str, Any], ...] = (
      "adaptive_buffer": False, "batching": False, "algorithm": "SHA-256"},
 )
 TABLE8_BY_CODE: Dict[str, Dict[str, Any]] = {c["code"]: c for c in TABLE8_CONFIGURATIONS}
-BATCH_WINDOW = 32  # files below SMALL_FILE_LIMIT per batched request (Section 3.4)
+# Files below SMALL_FILE_LIMIT per batched request (Section 3.4). Same variable
+# and default as blake3_ingest_module.BATCH_WINDOW, so the module and the
+# Technique Evaluation always batch identically.
+BATCH_WINDOW = _env_int("BLAKE3_BATCH_WINDOW", 32)
+# Same variable and default as blake3_ingest_module.READ_AHEAD: for the adaptive
+# buffer (C1, C4) and inputs of SMALL_FILE_LIMIT and above, read the next chunk
+# on a second thread while the current one is written to the engine.
+# Off by default, as in the Autopsy module: it gave no measurable gain there.
+READ_AHEAD = (os.environ.get("BLAKE3_READ_AHEAD", "0").strip().lower()
+              not in ("0", "false", "no", "off"))
+READ_AHEAD_DEPTH = 3
+# Same variable and default as blake3_ingest_module.STREAM_BUFFER_CAP: data sent
+# to the engine over the data stream goes in blocks of at most 1 MiB (2-16 MiB
+# blocks were slower in the Autopsy measurements). The engine still reads with
+# its Table 7 buffer. 0 sends full Table 7 blocks (testing only).
+STREAM_BUFFER_CAP = _env_int("BLAKE3_STREAM_BUFFER_CAP", 1 * MIB, minimum=0)
 
 
 def transfer_buffer(size_bytes: int, adaptive: bool) -> int:
-    """Bytes read from the evidence per write to the engine (Table 7 or fixed 1 MiB)."""
-    return adaptive_chunk_size(size_bytes) if adaptive else FIXED_BUFFER_BYTES
+    """Bytes read from the evidence per write to the engine.
+
+    Same rule as the Autopsy module (_transfer_buffer): fixed 1 MiB for
+    non-adaptive configurations, otherwise the Table 7 tier capped at
+    STREAM_BUFFER_CAP.
+    """
+    if not adaptive:
+        return FIXED_BUFFER_BYTES
+    tier = adaptive_chunk_size(size_bytes)
+    return min(tier, STREAM_BUFFER_CAP) if STREAM_BUFFER_CAP else tier
+
+
+def describe_stream_transfer() -> str:
+    """Same wording as the Autopsy module's policy text."""
+    if not STREAM_BUFFER_CAP:
+        return "sent to the engine in full Table 7 blocks"
+    return "sent to the engine in blocks of at most %s" % _tier_size_text(STREAM_BUFFER_CAP)
 
 
 class EngineSession:
@@ -1526,6 +1685,13 @@ class EngineSession:
         creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         self.process = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         bufsize=0, creationflags=creation)
+        # Buffered reader for result lines: readline() on the raw pipe
+        # (bufsize=0) reads one byte per system call, while the Autopsy module
+        # reads results through a buffered Java reader.
+        self._results = io.BufferedReader(self.process.stdout, buffer_size=64 * 1024)
+        # One transfer buffer per size for the whole session, as in the
+        # Autopsy module (_Sidecar._buffer) and the engine (_reusable_buffer).
+        self._buffers: Dict[int, bytearray] = {}
         result = self.hash_bytes(b"", "blake3_optimized")
         if result.get("digest") != KNOWN_VECTORS[b""]:
             self.close()
@@ -1533,7 +1699,12 @@ class EngineSession:
 
     def _write_file(self, path: str, size: int, adaptive: bool) -> None:
         chunk = transfer_buffer(size, adaptive)
-        buffer = bytearray(max(1, chunk))
+        if READ_AHEAD and adaptive and size >= SMALL_FILE_LIMIT:
+            self._write_file_read_ahead(path, size, chunk)
+            return
+        buffer = self._buffers.get(chunk)
+        if buffer is None:
+            buffer = self._buffers[chunk] = bytearray(max(1, chunk))
         view = memoryview(buffer)
         remaining = size
         with open(path, "rb", buffering=0) as source:
@@ -1544,8 +1715,51 @@ class EngineSession:
                 self.process.stdin.write(view[:count])
                 remaining -= count
 
+    def _write_file_read_ahead(self, path: str, size: int, chunk: int) -> None:
+        """Mirror of the Autopsy module's _Sidecar._send_read_ahead."""
+        free: "queue.Queue[Optional[bytearray]]" = queue.Queue()
+        full: "queue.Queue[Tuple[str, Any, int]]" = queue.Queue()
+        for _ in range(READ_AHEAD_DEPTH):
+            free.put(bytearray(max(1, chunk)))
+
+        def reader() -> None:
+            remaining = size
+            try:
+                with open(path, "rb", buffering=0) as source:
+                    while remaining:
+                        buffer = free.get()
+                        if buffer is None:
+                            return
+                        count = source.readinto(memoryview(buffer)[:min(chunk, remaining)])
+                        if not count:
+                            break
+                        full.put(("data", buffer, count))
+                        remaining -= count
+                full.put(("end", None, size - remaining))
+            except BaseException as exc:
+                full.put(("error", exc, 0))
+
+        worker = threading.Thread(target=reader, daemon=True)
+        worker.start()
+        sent = 0
+        try:
+            while True:
+                kind, item, count = full.get()
+                if kind == "end":
+                    break
+                if kind == "error":
+                    raise item
+                self.process.stdin.write(memoryview(item)[:count])
+                sent += count
+                free.put(item)
+        finally:
+            free.put(None)
+            worker.join(timeout=5)
+        if sent != size:
+            raise IOError("short read: %s changed while it was being sent" % path)
+
     def _read_result(self) -> Dict[str, Any]:
-        line = self.process.stdout.readline()
+        line = self._results.readline()
         if not line:
             raise RuntimeError("the engine closed the data stream")
         return json.loads(line)
@@ -1682,15 +1896,16 @@ def should_use_pool(count: int, total_bytes: int, threshold: int = POOL_THRESHOL
 
 
 def _small_file_task(path: str) -> Dict[str, Any]:
-    """Hash one small file; never raises (errors are returned per file)."""
+    """Hash one small file with its Table 7 buffer; never raises (errors are returned per file)."""
     try:
         expected = os.path.getsize(path)
+        chunk = adaptive_chunk_size(expected)
         started = time.perf_counter()
         hasher = _blake3_module.blake3(max_threads=1)
         total = 0
         with open(path, "rb", buffering=0) as source:
             while True:
-                block = source.read(1024 * 1024)
+                block = source.read(chunk)
                 if not block:
                     break
                 hasher.update(block)
