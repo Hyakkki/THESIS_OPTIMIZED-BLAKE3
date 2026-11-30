@@ -61,7 +61,14 @@ unknown profile's bytes are consumed and an error is returned, so the stream sta
 Copy-Item .\dist\optimized_blake3_hasher.exe ..\autopsy_plugin\BLAKE3_Autopsy_Module\
 ```
 
-The build script self-tests the executable. To test the packaged engine with the full module flow:
+The build script self-tests the executable and bundles the source, so the exe reports an
+engine fingerprint. `main_app.py`'s Technique Evaluation runs this same exe by default
+(`BLAKE3_ENGINE_PATH` overrides, as in the module) and only if its fingerprint matches the
+current `optimized_blake3.py`; otherwise it uses the source and notes that the exe needs a
+rebuild. It also times requests like the module (untimed warm-up read, then the timed
+request; run time = sum of requests). **Rebuild the exe after any engine change.**
+`tests/test_autopsy_module_flow.py` checks that the module and the app send the same
+requests and get the same digests, buffers, threads and batch grouping. To test the packaged engine with the full module flow:
 
 ```powershell
 $env:BLAKE3_TEST_ENGINE = "..\autopsy_plugin\BLAKE3_Autopsy_Module\optimized_blake3_hasher.exe"

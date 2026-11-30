@@ -39,6 +39,8 @@ from optimized_blake3 import (
     TABLE8_BY_CODE,
     TABLE8_CONFIGURATIONS,
     EngineSession,
+    READ_AHEAD,
+    describe_stream_transfer,
     detected_simd_tier,
     logical_cpu_count,
     physical_cpu_count,
@@ -861,11 +863,14 @@ def run_configuration_trials(
     runs: List[Dict[str, Any]] = []
     per_file: List[Dict[str, Any]] = []
     with EngineSession(engine_command) as session:
+        engine_info = dict(session.engine_info)
         def execute(configuration: Dict[str, Any], block: int, position: int, warmup: bool) -> None:
             _check_cancel(cancel)
-            started = time.perf_counter_ns()
             results = session.hash_set(files, configuration)
-            elapsed_s = max(1e-9, (time.perf_counter_ns() - started) / 1e9)
+            # Same definition as the Autopsy module's file_hashing_ms: the sum of
+            # the timed requests (each after its untimed warm-up read), with a
+            # batch's round trip counted once.
+            elapsed_s = max(1e-9, sum(float(r.get("end_to_end_ms") or 0.0) for r in results) / 1000.0)
             reference = expected[configuration["algorithm"]]
             for path, result, digest in zip(files, results, reference):
                 if result.get("status") != "ok" or result.get("digest") != digest:
@@ -937,6 +942,8 @@ def run_configuration_trials(
                 "threads": cores, "observed_speedup": comparison["speedup"],
                 "parallel_fraction": amdahl_parallel_fraction(comparison["speedup"], cores)}
     warnings = _warnings_for(summary, labels)
+    if engine_info.get("note"):
+        warnings.append(engine_info["note"])
     if trials < DEFAULT_TRIALS:
         warnings.append("%d trials per configuration; the thesis protocol uses %d."
                         % (trials, DEFAULT_TRIALS))
@@ -951,14 +958,19 @@ def run_configuration_trials(
         "experiment": "Table 8 configurations on one evidence file set (Section 3.5)",
         "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "host": host_information(),
+        "engine": engine_info,
         "design": {
             "trials_per_configuration": trials, "warmup_blocks": warmups,
             "order": "rotated in each trial block", "pairing": "by trial block",
-            "timing_scope": "first request to last response for the whole file set, through the "
-                            "engine data stream (Eq. 2)",
+            "timing_scope": "sum of the timed requests for the whole file set, each after an untimed "
+                            "warm-up read, batch round trips counted once — the Autopsy module's "
+                            "file_hashing_ms (Eq. 2)",
             "tests": "Shapiro-Wilk on paired differences, then paired t-test or Wilcoxon signed-rank; "
                      "Holm over the comparisons with C0; d = mean(d)/s_d (Eq. 18)",
             "simd": detected_simd_tier() + " — identical in every configuration (not a technique)",
+            "transfer": "adaptive configurations: %s (engine reads with its Table 7 buffer); "
+                        "read-ahead %s — same rules as the Autopsy module"
+                        % (describe_stream_transfer(), "on" if READ_AHEAD else "off"),
         },
         "workload": {
             "files": len(files), "total_bytes": total_bytes,

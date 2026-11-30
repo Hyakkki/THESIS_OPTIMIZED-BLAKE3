@@ -103,6 +103,28 @@ KNOWN_VECTORS = {
 }
 
 
+@functools.lru_cache(maxsize=1)
+def engine_fingerprint() -> str:
+    """SHA-256 of this engine's source code (line endings normalized).
+
+    The packaged executable bundles optimized_blake3.py (build_sidecar.ps1
+    --add-data), so the exe and the source report the same value only when the
+    exe was built from the current source. The standalone app uses it to make
+    sure it runs the same engine as the Autopsy module.
+    """
+    candidates = []
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(getattr(sys, "_MEIPASS", "")) / "optimized_blake3.py")
+    candidates.append(Path(__file__))
+    for candidate in candidates:
+        try:
+            data = candidate.read_bytes()
+        except OSError:
+            continue
+        return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+    return "unknown"
+
+
 class OperationCancelled(Exception):
     """Raised when a long-running operation is cancelled by the user."""
 
@@ -147,6 +169,7 @@ class HashResult:
         result["message"] = self.error or ""
         result["threads_semantics"] = "maximum native worker threads"
         result["physical_cores"] = physical_cpu_count()
+        result["engine_fingerprint"] = engine_fingerprint()
         return result
 
 
@@ -1438,7 +1461,8 @@ def hash_file_reference(
 # Worker pool for everyday small-file hashing (Hash Files page)
 # ─────────────────────────────────────────────────────────────────────────────
 
-DEFAULT_BATCH_SIZE = 32
+# Same variable and default as BATCH_WINDOW and the Autopsy module.
+DEFAULT_BATCH_SIZE = _env_int("BLAKE3_BATCH_WINDOW", 32)
 
 
 def _worker_ready() -> int:
@@ -1484,6 +1508,7 @@ def self_test() -> Dict[str, Any]:
         "backend": "blake3 native extension",
         "backend_version": str(getattr(_blake3_module, "__version__", "unknown")),
         "simd_tier": detected_simd_tier(),
+        "engine_fingerprint": engine_fingerprint(),
     }
 
 
@@ -1631,37 +1656,154 @@ TABLE8_CONFIGURATIONS: Tuple[Dict[str, Any], ...] = (
      "adaptive_buffer": False, "batching": False, "algorithm": "SHA-256"},
 )
 TABLE8_BY_CODE: Dict[str, Dict[str, Any]] = {c["code"]: c for c in TABLE8_CONFIGURATIONS}
-BATCH_WINDOW = 32  # files below SMALL_FILE_LIMIT per batched request (Section 3.4)
+# Files below SMALL_FILE_LIMIT per batched request (Section 3.4). Same variable
+# and default as blake3_ingest_module.BATCH_WINDOW, so the module and the
+# Technique Evaluation always batch identically.
+BATCH_WINDOW = _env_int("BLAKE3_BATCH_WINDOW", 32)
+# Same variable and default as blake3_ingest_module.READ_AHEAD: for the adaptive
+# buffer (C1, C4) and inputs of SMALL_FILE_LIMIT and above, read the next chunk
+# on a second thread while the current one is written to the engine.
+# Off by default, as in the Autopsy module: it gave no measurable gain there.
+READ_AHEAD = (os.environ.get("BLAKE3_READ_AHEAD", "0").strip().lower()
+              not in ("0", "false", "no", "off"))
+READ_AHEAD_DEPTH = 3
+# Same variable and default as blake3_ingest_module.STREAM_BUFFER_CAP: data sent
+# to the engine over the data stream goes in blocks of at most 1 MiB (2-16 MiB
+# blocks were slower in the Autopsy measurements). The engine still reads with
+# its Table 7 buffer. 0 sends full Table 7 blocks (testing only).
+STREAM_BUFFER_CAP = _env_int("BLAKE3_STREAM_BUFFER_CAP", 1 * MIB, minimum=0)
 
 
 def transfer_buffer(size_bytes: int, adaptive: bool) -> int:
-    """Bytes read from the evidence per write to the engine (Table 7 or fixed 1 MiB)."""
-    return adaptive_chunk_size(size_bytes) if adaptive else FIXED_BUFFER_BYTES
+    """Bytes read from the evidence per write to the engine.
+
+    Same rule as the Autopsy module (_transfer_buffer): fixed 1 MiB for
+    non-adaptive configurations, otherwise the Table 7 tier capped at
+    STREAM_BUFFER_CAP.
+    """
+    if not adaptive:
+        return FIXED_BUFFER_BYTES
+    tier = adaptive_chunk_size(size_bytes)
+    return min(tier, STREAM_BUFFER_CAP) if STREAM_BUFFER_CAP else tier
+
+
+def describe_stream_transfer() -> str:
+    """Same wording as the Autopsy module's policy text."""
+    if not STREAM_BUFFER_CAP:
+        return "sent to the engine in full Table 7 blocks"
+    return "sent to the engine in blocks of at most %s" % _tier_size_text(STREAM_BUFFER_CAP)
+
+
+PACKAGED_ENGINE = (Path(__file__).resolve().parents[1] / "autopsy_plugin" / "BLAKE3_Autopsy_Module"
+                   / "optimized_blake3_hasher.exe")
+# Same switches as the Autopsy module (blake3_ingest_module.py).
+STREAM_THREADS = _env_int("BLAKE3_STREAM_THREADS", 0, minimum=0)
+FILE_CACHE_WARMUP = (os.environ.get("BLAKE3_FILE_CACHE_WARMUP", "1").strip().lower()
+                     not in ("0", "false", "no", "off"))
+
+
+def engine_command(path: Optional[os.PathLike[str] | str] = None) -> List[str]:
+    """Command that starts the engine ``--server``, as the Autopsy module does.
+
+    Order: ``path``, else BLAKE3_ENGINE_PATH (the module's variable), else the
+    packaged optimized_blake3_hasher.exe used by Autopsy, else this source file.
+    BLAKE3_STREAM_THREADS adds ``--threads`` exactly like the module.
+    """
+    chosen = str(path or os.environ.get("BLAKE3_ENGINE_PATH", "").strip()
+                 or (PACKAGED_ENGINE if PACKAGED_ENGINE.is_file() else ""))
+    if chosen and not chosen.lower().endswith(".py"):
+        command = [chosen, "--server"]
+    else:
+        command = [sys.executable, chosen or str(Path(__file__).resolve()), "--server"]
+    if STREAM_THREADS:
+        command += ["--threads", str(STREAM_THREADS)]
+    return command
 
 
 class EngineSession:
     """Client of the persistent ``--server`` data stream (thesis Section 3.4).
 
-    Mirrors the Autopsy module: the engine is started once, every file is sent
-    as raw bytes read in the configured transfer buffer, and small files can be
-    grouped into one batched request. Used by the standalone Technique
-    Evaluation so it measures exactly what the Autopsy module measures.
+    Mirrors the Autopsy module so the standalone Technique Evaluation measures
+    what the module measures:
+
+    * the same engine: by default the packaged optimized_blake3_hasher.exe that
+      Autopsy runs (BLAKE3_ENGINE_PATH overrides). If that exe was not built
+      from the current source (different engine_fingerprint) and no engine was
+      chosen explicitly, the session falls back to the source and says why in
+      ``engine_info["note"]``;
+    * the same requests: transfer buffer, read-ahead, batches of up to
+      BATCH_WINDOW files below SMALL_FILE_LIMIT, one request for every other file;
+    * the same timing: an untimed warm-up read of the file(s) (1 MiB buffer,
+      BLAKE3_FILE_CACHE_WARMUP), then the timed request from the first byte sent
+      to the parsed response; a batch's time is divided among its files by size.
     """
 
     def __init__(self, command: Optional[Sequence[str]] = None) -> None:
+        explicit = command is not None or bool(os.environ.get("BLAKE3_ENGINE_PATH", "").strip())
+        self.command = list(command or engine_command())
+        self._start()
+        note = ""
+        if self.fingerprint != engine_fingerprint():
+            note = ("The engine at %s was not built from the current optimized_blake3.py; "
+                    "rebuild it with build_sidecar.ps1." % self.command[0])
+            if not explicit and self.command[0] != sys.executable:
+                self.close()
+                self.command = [sys.executable, str(Path(__file__).resolve()), "--server"] + (
+                    ["--threads", str(STREAM_THREADS)] if STREAM_THREADS else [])
+                self._start()
+                note += " The Python source engine was used instead."
+        executable = self.command[0] if self.command[0] != sys.executable else self.command[1]
+        self.engine_info = {
+            "command": " ".join(self.command),
+            "kind": "Python source" if self.command[0] == sys.executable else "packaged executable",
+            "path": executable,
+            "sha256": _file_sha256(executable),
+            "engine_fingerprint": self.fingerprint,
+            "matches_source": self.fingerprint == engine_fingerprint(),
+            "file_cache_warmup": FILE_CACHE_WARMUP,
+            "note": note,
+        }
+
+    def _start(self) -> None:
         import subprocess
-        self.command = list(command or [sys.executable, str(Path(__file__).resolve()), "--server"])
         creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         self.process = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         bufsize=0, creationflags=creation)
+        # Buffered reader for result lines: readline() on the raw pipe
+        # (bufsize=0) reads one byte per system call, while the Autopsy module
+        # reads results through a buffered Java reader.
+        self._results = io.BufferedReader(self.process.stdout, buffer_size=64 * 1024)
+        # One transfer buffer per size for the whole session, as in the
+        # Autopsy module (_Sidecar._buffer) and the engine (_reusable_buffer).
+        self._buffers: Dict[int, bytearray] = {}
         result = self.hash_bytes(b"", "blake3_optimized")
         if result.get("digest") != KNOWN_VECTORS[b""]:
             self.close()
             raise RuntimeError("engine self-test failed: %s" % result)
+        self.fingerprint = str(result.get("engine_fingerprint", "unknown"))
+        self._warm_buffer = bytearray(FIXED_BUFFER_BYTES)
+
+    def _warm(self, paths: Sequence[str]) -> None:
+        """Untimed read of each file before its timed request (module: _warm_content)."""
+        if not FILE_CACHE_WARMUP:
+            return
+        view = memoryview(self._warm_buffer)
+        for path in paths:
+            try:
+                with open(path, "rb", buffering=0) as source:
+                    while source.readinto(view):
+                        pass
+            except OSError:
+                pass
 
     def _write_file(self, path: str, size: int, adaptive: bool) -> None:
         chunk = transfer_buffer(size, adaptive)
-        buffer = bytearray(max(1, chunk))
+        if READ_AHEAD and adaptive and size >= SMALL_FILE_LIMIT:
+            self._write_file_read_ahead(path, size, chunk)
+            return
+        buffer = self._buffers.get(chunk)
+        if buffer is None:
+            buffer = self._buffers[chunk] = bytearray(max(1, chunk))
         view = memoryview(buffer)
         remaining = size
         with open(path, "rb", buffering=0) as source:
@@ -1672,8 +1814,51 @@ class EngineSession:
                 self.process.stdin.write(view[:count])
                 remaining -= count
 
+    def _write_file_read_ahead(self, path: str, size: int, chunk: int) -> None:
+        """Mirror of the Autopsy module's _Sidecar._send_read_ahead."""
+        free: "queue.Queue[Optional[bytearray]]" = queue.Queue()
+        full: "queue.Queue[Tuple[str, Any, int]]" = queue.Queue()
+        for _ in range(READ_AHEAD_DEPTH):
+            free.put(bytearray(max(1, chunk)))
+
+        def reader() -> None:
+            remaining = size
+            try:
+                with open(path, "rb", buffering=0) as source:
+                    while remaining:
+                        buffer = free.get()
+                        if buffer is None:
+                            return
+                        count = source.readinto(memoryview(buffer)[:min(chunk, remaining)])
+                        if not count:
+                            break
+                        full.put(("data", buffer, count))
+                        remaining -= count
+                full.put(("end", None, size - remaining))
+            except BaseException as exc:
+                full.put(("error", exc, 0))
+
+        worker = threading.Thread(target=reader, daemon=True)
+        worker.start()
+        sent = 0
+        try:
+            while True:
+                kind, item, count = full.get()
+                if kind == "end":
+                    break
+                if kind == "error":
+                    raise item
+                self.process.stdin.write(memoryview(item)[:count])
+                sent += count
+                free.put(item)
+        finally:
+            free.put(None)
+            worker.join(timeout=5)
+        if sent != size:
+            raise IOError("short read: %s changed while it was being sent" % path)
+
     def _read_result(self) -> Dict[str, Any]:
-        line = self.process.stdout.readline()
+        line = self._results.readline()
         if not line:
             raise RuntimeError("the engine closed the data stream")
         return json.loads(line)
@@ -1704,15 +1889,26 @@ class EngineSession:
         """Hash every file the way the Autopsy module does under ``configuration``.
 
         Batching configurations send files below SMALL_FILE_LIMIT in groups of up
-        to BATCH_WINDOW; every other file is one request. Results keep input order.
+        to BATCH_WINDOW; every other file is one request. Results keep input order
+        and carry ``end_to_end_ms`` (the module's end_to_end_elapsed_ms); batched
+        files also carry ``batch_size`` and ``batch_elapsed_ms``.
         """
         profile, adaptive = configuration["profile"], configuration["adaptive_buffer"]
         results: Dict[int, Dict[str, Any]] = {}
         pending: List[int] = []
 
         def flush() -> None:
-            for index, result in zip(pending, self.hash_batch([paths[i] for i in pending],
-                                                              profile, adaptive)):
+            group = [paths[i] for i in pending]
+            self._warm(group)
+            started = time.perf_counter_ns()
+            batch = self.hash_batch(group, profile, adaptive)
+            elapsed_ms = (time.perf_counter_ns() - started) / 1e6
+            sizes = [os.path.getsize(p) for p in group]
+            total = float(sum(sizes))
+            for index, size, result in zip(pending, sizes, batch):
+                share = size / total if total > 0 else 1.0 / len(batch)
+                result.update(end_to_end_ms=elapsed_ms * share, batch_size=len(batch),
+                              batch_elapsed_ms=elapsed_ms)
                 results[index] = result
             pending.clear()
 
@@ -1722,7 +1918,11 @@ class EngineSession:
                 if len(pending) >= BATCH_WINDOW:
                     flush()
             else:
-                results[index] = self.hash_file(path, profile, adaptive)
+                self._warm([path])
+                started = time.perf_counter_ns()
+                result = self.hash_file(path, profile, adaptive)
+                result["end_to_end_ms"] = (time.perf_counter_ns() - started) / 1e6
+                results[index] = result
         if pending:
             flush()
         return [results[i] for i in range(len(paths))]
@@ -1744,6 +1944,17 @@ class EngineSession:
 
     def __exit__(self, *_exc) -> None:
         self.close()
+
+
+def _file_sha256(path: str) -> str:
+    try:
+        digest = hashlib.sha256()
+        with open(path, "rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(block)
+        return digest.hexdigest()
+    except OSError:
+        return ""
 
 
 def _benchmark(paths: Sequence[str], rounds: int, threads: Optional[int]) -> Dict[str, Any]:

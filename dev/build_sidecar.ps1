@@ -1,5 +1,8 @@
-# Builds optimized_blake3_hasher.exe (the engine used by the Autopsy module)
-# from optimized_blake3.py with PyInstaller, then self-tests the result.
+# Builds optimized_blake3_hasher.exe (the engine used by the Autopsy module and,
+# by default, by main_app.py's Technique Evaluation) from optimized_blake3.py with
+# PyInstaller, then self-tests the result. The source is bundled so the exe can
+# report its engine fingerprint; the app only uses an exe whose fingerprint
+# matches the current optimized_blake3.py.
 #   .\build_sidecar.ps1                      # uses "python" on PATH
 #   .\build_sidecar.ps1 -Python C:\path\to\python.exe
 param([string]$Python = "python")
@@ -23,7 +26,8 @@ try {
     Invoke-Native { & $Python -m pip install --disable-pip-version-check -r requirements.txt "pyinstaller==6.22.2" } `
         "Dependency installation failed."
     Invoke-Native { & $Python -m PyInstaller --noconfirm --clean --onefile `
-        --name optimized_blake3_hasher --collect-all blake3 optimized_blake3.py } `
+        --name optimized_blake3_hasher --collect-all blake3 `
+        --add-data "optimized_blake3.py;." optimized_blake3.py } `
         "PyInstaller build failed."
     $builtExecutable = Join-Path $moduleDirectory "dist\optimized_blake3_hasher.exe"
     if (-not (Test-Path -LiteralPath $builtExecutable)) {
