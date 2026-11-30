@@ -1501,6 +1501,13 @@ class TechniqueBenchmarkTab(_Tab):
                 notes.append("Amdahl's Law (Eq. 17): the %s speedup on %d threads implies a parallel portion "
                              "P = %.2f." % (code, amdahl["threads"], amdahl["parallel_fraction"]))
         exports = report["exports"]
+        engine = report.get("engine") or {}
+        if engine:
+            notes.append("Engine: %s%s · SHA-256 %s" % (
+                engine.get("kind", ""),
+                " (the same file the Autopsy module runs; its report shows the same SHA-256)"
+                if engine.get("kind") == "packaged executable" else "",
+                engine.get("sha256", "")))
         notes.append("Saved: %s · %s · %s" % (exports["json"], exports["summary_csv"], exports["runs_csv"]))
         if report["warnings"]:
             notes.append("Notes: " + " ".join(report["warnings"]))
