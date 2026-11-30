@@ -52,15 +52,12 @@ from optimized_blake3 import (                                    # noqa: E402
     MIB,
     READ_AHEAD,
     SMALL_FILE_LIMIT,
-    STREAM_BUFFER_CAP,
     TABLE8_CONFIGURATIONS,
-    describe_stream_transfer,
     THESIS_TITLE,
     TOOL_NAME,
     TOOL_SHORT_NAME,
     TOOL_SUBTITLE,
     OperationCancelled,
-    describe_buffer_tiers,
     detected_simd_tier,
     hash_paths,
     make_worker_pool,
@@ -749,8 +746,7 @@ class HashFilesTab(_Tab):
         self._report: Optional[Dict[str, Any]] = None
         _heading(self.body, "Hash Files",
                  "Fingerprint evidence with Optimized BLAKE3: adaptive buffer sizing, batching of small "
-                 "files, and multithreading of large files on the physical CPU cores — the same size "
-                 "rules as the Autopsy module. Large local files are read through a memory map.",
+                 "files, and multithreading of large files on the physical CPU cores.",
                  eyebrow="Hashing")
 
         # Hero: add evidence
@@ -1206,20 +1202,11 @@ class HashFilesTab(_Tab):
 # Technique Evaluation (thesis Table 8)
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Batching / threading threshold as text, from the same constant the engine and
-# the Autopsy module use (BLAKE3_SMALL_FILE_LIMIT), so every label stays in sync.
-LIMIT_TEXT = ("%d MiB" % (SMALL_FILE_LIMIT // MIB) if SMALL_FILE_LIMIT % MIB == 0
-              else format_size(SMALL_FILE_LIMIT))
-
 _CONFIGURATION_HELP = {
     "C0": "Baseline: fixed 1 MiB buffer, one thread, one request per file. Everything is compared with it.",
-    "C1": "Only buffer sizing: the engine buffer follows file size (%s); data is %s%s." % (
-        describe_buffer_tiers(),
-        describe_stream_transfer(),
-        "; files of %s and above are read ahead on a second thread" % LIMIT_TEXT
-        if READ_AHEAD else ""),
-    "C2": "Only batching: files below %s are sent up to %d per request." % (LIMIT_TEXT, BATCH_WINDOW),
-    "C3": "Only multithreading: files of %s and above use the physical CPU cores." % LIMIT_TEXT,
+    "C1": "Only buffer sizing: the buffer follows file size (Table 7: 64 KiB to 16 MiB).",
+    "C2": "Only batching: files below 32 MiB are sent up to 32 per request.",
+    "C3": "Only multithreading: files of 32 MiB and above use the physical CPU cores.",
     "C4": "All three techniques together (the optimized implementation).",
     "R1": "MD5 with a fixed 1 MiB buffer — reference point only.",
     "R2": "SHA-256 with a fixed 1 MiB buffer — reference point only.",
@@ -1281,16 +1268,14 @@ class TechniqueBenchmarkTab(_Tab):
         _heading(self.body, "Technique Evaluation",
                  "Measures each optimization on its own and all together (thesis Table 8). Every "
                  "configuration hashes the same files through the same engine and data stream as the "
-                 "Autopsy module, with the same rules (data %s); only the buffer size, batching and "
-                 "threading change. Native SIMD (%s) is the same in every configuration."
-                 % (describe_stream_transfer(), detected_simd_tier().split(" (")[0]),
+                 "Autopsy module; only the buffer size, batching and threading change. Native SIMD "
+                 "(%s) is the same in every configuration." % detected_simd_tier().split(" (")[0],
                  eyebrow="Evaluation")
 
         # 1. files
         setup = _section(self.body, "Choose the evidence files",
                          "Use a mixed set, like the files of a disk image: many small files (batching "
-                         "applies below %s) and some large ones (threading applies from %s)."
-                         % (LIMIT_TEXT, LIMIT_TEXT), step=1)
+                         "applies below 32 MiB) and some large ones (threading applies from 32 MiB).", step=1)
         buttons = frame(setup)
         buttons.pack(fill="x", pady=(0, 10))
         FlatButton(buttons, "Add files…", self._add_files, kind="primary").pack(side="left", padx=(0, 6))
@@ -1395,8 +1380,8 @@ class TechniqueBenchmarkTab(_Tab):
         small = sum(1 for s in sizes if s < SMALL_FILE_LIMIT)
         self._file_summary.set(
             "No files yet." if not sizes else
-            "%d files · %s · %d below %s (batching applies) · %d of %s or more (threading applies)"
-            % (len(sizes), format_size(sum(sizes)), small, LIMIT_TEXT, len(sizes) - small, LIMIT_TEXT))
+            "%d files · %s · %d below 32 MiB (batching applies) · %d of 32 MiB or more (threading applies)"
+            % (len(sizes), format_size(sum(sizes)), small, len(sizes) - small))
 
     def _add(self, paths):
         known = set(self._files)
@@ -1722,22 +1707,15 @@ class OverviewTab(_Tab):
         grid.pack(fill="x", padx=24, pady=(0, 16))
         for index, (icon, name, detail) in enumerate((
             ("▤", "Adaptive buffer sizing",
-             ("Reads each file with a buffer that fits its size (Table 7): 64 KiB for the smallest files "
-              "up to 16 MiB for files of 1 GiB and above, instead of a fixed 1 MiB."
-              if describe_buffer_tiers().startswith("Table 7") else
-              "Reads each file with a buffer chosen by its size (%s) instead of a fixed 1 MiB."
-              % describe_buffer_tiers())
-             + (" Files of %s and above are read ahead: the next chunk is read while the current one "
-                "is hashed." % LIMIT_TEXT if READ_AHEAD else "")
-             + " Large local files are memory-mapped; data streamed to the engine (Autopsy, "
-               "Technique Evaluation) is %s." % describe_stream_transfer()),
+             "Reads each file with a buffer that fits its size (Table 7): 64 KiB for the smallest files up "
+             "to 16 MiB for files of 1 GiB and above, instead of a fixed 1 MiB."),
             ("▦", "Batching small files",
-             "Files below %s are sent to the hashing engine up to %d per request, so one request "
-             "serves many files. Each file still gets its own digest." % (LIMIT_TEXT, BATCH_WINDOW)),
+             "Files below %d MiB are sent to the hashing engine up to %d per request, so one request "
+             "serves many files. Each file still gets its own digest." % (SMALL_FILE_LIMIT // MIB, BATCH_WINDOW)),
             ("⚡", "Multithreading large files",
-             "Files of %s and above use BLAKE3's own parallel mode on the %d physical CPU cores. "
+             "Files of %d MiB and above use BLAKE3's own parallel mode on the %d physical CPU cores. "
              "Smaller files stay single-threaded because starting threads costs more than it saves."
-             % (LIMIT_TEXT, physical_cpu_count())),
+             % (SMALL_FILE_LIMIT // MIB, physical_cpu_count())),
         )):
             grid.columnconfigure(index, weight=1, uniform="tech")
             cell = tk.Frame(grid, bg=P["surface"], highlightbackground=P["border"], highlightthickness=1)
@@ -1762,9 +1740,8 @@ class OverviewTab(_Tab):
             tree_insert(table, (
                 configuration["label"],
                 "adaptive (Table 7)" if configuration["adaptive_buffer"] else "fixed 1 MiB",
-                ("files below %s" % LIMIT_TEXT) if configuration["batching"] else "no",
-                (("physical cores at %s and above" % LIMIT_TEXT) if threaded else "one")
-                if blake3_run else "n/a"))
+                "files below 32 MiB" if configuration["batching"] else "no",
+                ("physical cores at 32 MiB and above" if threaded else "one") if blake3_run else "n/a"))
         FlatButton(configs, "Open Technique Evaluation →", lambda: app.show("technique"), kind="ghost",
                    size="sm").pack(anchor="w", pady=(10, 0))
 

@@ -1438,8 +1438,7 @@ def hash_file_reference(
 # Worker pool for everyday small-file hashing (Hash Files page)
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Same variable and default as BATCH_WINDOW and the Autopsy module.
-DEFAULT_BATCH_SIZE = _env_int("BLAKE3_BATCH_WINDOW", 32)
+DEFAULT_BATCH_SIZE = 32
 
 
 def _worker_ready() -> int:
@@ -1632,42 +1631,12 @@ TABLE8_CONFIGURATIONS: Tuple[Dict[str, Any], ...] = (
      "adaptive_buffer": False, "batching": False, "algorithm": "SHA-256"},
 )
 TABLE8_BY_CODE: Dict[str, Dict[str, Any]] = {c["code"]: c for c in TABLE8_CONFIGURATIONS}
-# Files below SMALL_FILE_LIMIT per batched request (Section 3.4). Same variable
-# and default as blake3_ingest_module.BATCH_WINDOW, so the module and the
-# Technique Evaluation always batch identically.
-BATCH_WINDOW = _env_int("BLAKE3_BATCH_WINDOW", 32)
-# Same variable and default as blake3_ingest_module.READ_AHEAD: for the adaptive
-# buffer (C1, C4) and inputs of SMALL_FILE_LIMIT and above, read the next chunk
-# on a second thread while the current one is written to the engine.
-# Off by default, as in the Autopsy module: it gave no measurable gain there.
-READ_AHEAD = (os.environ.get("BLAKE3_READ_AHEAD", "0").strip().lower()
-              not in ("0", "false", "no", "off"))
-READ_AHEAD_DEPTH = 3
-# Same variable and default as blake3_ingest_module.STREAM_BUFFER_CAP: data sent
-# to the engine over the data stream goes in blocks of at most 1 MiB (2-16 MiB
-# blocks were slower in the Autopsy measurements). The engine still reads with
-# its Table 7 buffer. 0 sends full Table 7 blocks (testing only).
-STREAM_BUFFER_CAP = _env_int("BLAKE3_STREAM_BUFFER_CAP", 1 * MIB, minimum=0)
+BATCH_WINDOW = 32  # files below SMALL_FILE_LIMIT per batched request (Section 3.4)
 
 
 def transfer_buffer(size_bytes: int, adaptive: bool) -> int:
-    """Bytes read from the evidence per write to the engine.
-
-    Same rule as the Autopsy module (_transfer_buffer): fixed 1 MiB for
-    non-adaptive configurations, otherwise the Table 7 tier capped at
-    STREAM_BUFFER_CAP.
-    """
-    if not adaptive:
-        return FIXED_BUFFER_BYTES
-    tier = adaptive_chunk_size(size_bytes)
-    return min(tier, STREAM_BUFFER_CAP) if STREAM_BUFFER_CAP else tier
-
-
-def describe_stream_transfer() -> str:
-    """Same wording as the Autopsy module's policy text."""
-    if not STREAM_BUFFER_CAP:
-        return "sent to the engine in full Table 7 blocks"
-    return "sent to the engine in blocks of at most %s" % _tier_size_text(STREAM_BUFFER_CAP)
+    """Bytes read from the evidence per write to the engine (Table 7 or fixed 1 MiB)."""
+    return adaptive_chunk_size(size_bytes) if adaptive else FIXED_BUFFER_BYTES
 
 
 class EngineSession:
@@ -1685,13 +1654,6 @@ class EngineSession:
         creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         self.process = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         bufsize=0, creationflags=creation)
-        # Buffered reader for result lines: readline() on the raw pipe
-        # (bufsize=0) reads one byte per system call, while the Autopsy module
-        # reads results through a buffered Java reader.
-        self._results = io.BufferedReader(self.process.stdout, buffer_size=64 * 1024)
-        # One transfer buffer per size for the whole session, as in the
-        # Autopsy module (_Sidecar._buffer) and the engine (_reusable_buffer).
-        self._buffers: Dict[int, bytearray] = {}
         result = self.hash_bytes(b"", "blake3_optimized")
         if result.get("digest") != KNOWN_VECTORS[b""]:
             self.close()
@@ -1699,12 +1661,7 @@ class EngineSession:
 
     def _write_file(self, path: str, size: int, adaptive: bool) -> None:
         chunk = transfer_buffer(size, adaptive)
-        if READ_AHEAD and adaptive and size >= SMALL_FILE_LIMIT:
-            self._write_file_read_ahead(path, size, chunk)
-            return
-        buffer = self._buffers.get(chunk)
-        if buffer is None:
-            buffer = self._buffers[chunk] = bytearray(max(1, chunk))
+        buffer = bytearray(max(1, chunk))
         view = memoryview(buffer)
         remaining = size
         with open(path, "rb", buffering=0) as source:
@@ -1715,51 +1672,8 @@ class EngineSession:
                 self.process.stdin.write(view[:count])
                 remaining -= count
 
-    def _write_file_read_ahead(self, path: str, size: int, chunk: int) -> None:
-        """Mirror of the Autopsy module's _Sidecar._send_read_ahead."""
-        free: "queue.Queue[Optional[bytearray]]" = queue.Queue()
-        full: "queue.Queue[Tuple[str, Any, int]]" = queue.Queue()
-        for _ in range(READ_AHEAD_DEPTH):
-            free.put(bytearray(max(1, chunk)))
-
-        def reader() -> None:
-            remaining = size
-            try:
-                with open(path, "rb", buffering=0) as source:
-                    while remaining:
-                        buffer = free.get()
-                        if buffer is None:
-                            return
-                        count = source.readinto(memoryview(buffer)[:min(chunk, remaining)])
-                        if not count:
-                            break
-                        full.put(("data", buffer, count))
-                        remaining -= count
-                full.put(("end", None, size - remaining))
-            except BaseException as exc:
-                full.put(("error", exc, 0))
-
-        worker = threading.Thread(target=reader, daemon=True)
-        worker.start()
-        sent = 0
-        try:
-            while True:
-                kind, item, count = full.get()
-                if kind == "end":
-                    break
-                if kind == "error":
-                    raise item
-                self.process.stdin.write(memoryview(item)[:count])
-                sent += count
-                free.put(item)
-        finally:
-            free.put(None)
-            worker.join(timeout=5)
-        if sent != size:
-            raise IOError("short read: %s changed while it was being sent" % path)
-
     def _read_result(self) -> Dict[str, Any]:
-        line = self._results.readline()
+        line = self.process.stdout.readline()
         if not line:
             raise RuntimeError("the engine closed the data stream")
         return json.loads(line)

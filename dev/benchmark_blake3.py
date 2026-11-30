@@ -39,8 +39,6 @@ from optimized_blake3 import (
     TABLE8_BY_CODE,
     TABLE8_CONFIGURATIONS,
     EngineSession,
-    READ_AHEAD,
-    describe_stream_transfer,
     detected_simd_tier,
     logical_cpu_count,
     physical_cpu_count,
@@ -961,9 +959,6 @@ def run_configuration_trials(
             "tests": "Shapiro-Wilk on paired differences, then paired t-test or Wilcoxon signed-rank; "
                      "Holm over the comparisons with C0; d = mean(d)/s_d (Eq. 18)",
             "simd": detected_simd_tier() + " — identical in every configuration (not a technique)",
-            "transfer": "adaptive configurations: %s (engine reads with its Table 7 buffer); "
-                        "read-ahead %s — same rules as the Autopsy module"
-                        % (describe_stream_transfer(), "on" if READ_AHEAD else "off"),
         },
         "workload": {
             "files": len(files), "total_bytes": total_bytes,
