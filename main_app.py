@@ -1254,14 +1254,14 @@ _RESULT_COLUMNS = [
     ("mean", "Mean time", 90, "e"), ("ci", "95% CI (ms)", 135, "e"), ("cv", "CV", 60, "e"),
     ("thr", "MiB/s", 65, "e"), ("cpu", "CPU", 65, "e"), ("rss", "Peak MiB", 75, "e"),
     ("speed", "Speedup", 90, "e"), ("sci", "Speedup CI", 115, "e"),
-    ("change", "Time Δ", 75, "e"), ("p", "p Holm (test)", 100, "e"), ("delta", "Effect d", 120, "w"),
+    ("change", "Time Δ", 75, "e"), ("p", "p Holm (test)", 100, "e"), ("delta", "Effect d_z", 120, "w"),
 ]
 
 _GLOSSARY = (
     "Mean time: all files hashed once (Eq. 2, 7); 95% CI uses the t critical value (Eq. 9); CV (Eq. 10) "
     "above 10 % means the computer was busy — re-run.  Speedup = C0 mean ÷ configuration mean (Eq. 3).  "
     "p Holm (test): Holm-corrected p of the paired t-test (t) when the paired differences are normal "
-    "(Shapiro–Wilk), otherwise the Wilcoxon signed-rank test (W).  Effect d: Eq. 18.  "
+    "(Shapiro–Wilk), otherwise the Wilcoxon signed-rank test (W).  Effect d_z: Eq. 12.  "
     "'✔ Faster' means p Holm < 0.05.  MD5 and SHA-256 are reference points and are not tested."
 )
 
@@ -1498,16 +1498,9 @@ class TechniqueBenchmarkTab(_Tab):
         notes = []
         for code, amdahl in report["amdahl"].items():
             if amdahl.get("parallel_fraction") is not None:
-                notes.append("Amdahl's Law (Eq. 17): the %s speedup on %d threads implies a parallel portion "
+                notes.append("Amdahl's Law (Eq. 11): the %s speedup on %d threads implies a parallel portion "
                              "P = %.2f." % (code, amdahl["threads"], amdahl["parallel_fraction"]))
         exports = report["exports"]
-        engine = report.get("engine") or {}
-        if engine:
-            notes.append("Engine: %s%s · SHA-256 %s" % (
-                engine.get("kind", ""),
-                " (the same file the Autopsy module runs; its report shows the same SHA-256)"
-                if engine.get("kind") == "packaged executable" else "",
-                engine.get("sha256", "")))
         notes.append("Saved: %s · %s · %s" % (exports["json"], exports["summary_csv"], exports["runs_csv"]))
         if report["warnings"]:
             notes.append("Notes: " + " ".join(report["warnings"]))
@@ -1546,10 +1539,10 @@ _CHECK_NAMES = {
     "V1": "Matches the official BLAKE3 test values",
     "V2": "Agrees with an independent BLAKE3 implementation",
     "V3": "Same hash with every setting, configuration and engine profile",
-    "H1": "Collision test (Eq. 15)",
-    "H2": "Avalanche effect test (Eq. 13)",
-    "H3": "Hash distribution test (Eq. 14)",
-    "H4": "Deterministic output test (Eq. 16)",
+    "H1": "Collision test (Eq. 17)",
+    "H2": "Avalanche effect test (Eq. 15)",
+    "H3": "Hash distribution test (Eq. 16)",
+    "H4": "Deterministic output test (Eq. 18)",
 }
 
 
