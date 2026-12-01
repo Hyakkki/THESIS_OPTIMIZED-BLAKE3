@@ -17,12 +17,12 @@ Hash-behaviour tests of thesis Section 3.5 (computed through the optimized
 engine path):
 
 H1  Collision test - identical digests among 10,000 distinct random inputs,
-    collision rate CR (Eq. 15).
+    collision rate CR (Eq. 17).
 H2  Avalanche effect - one bit flipped in each of 1,000 random inputs,
-    AE = HD / 256 x 100 (Eq. 13), expected close to 50 %.
+    AE = HD / 256 x 100 (Eq. 15), expected close to 50 %.
 H3  Hash distribution - chi-square of the byte values of the same 10,000
-    digests against a uniform distribution (Eq. 14), not significant at 0.05.
-H4  Deterministic output - each input hashed ten times, D (Eq. 16) = 100 %.
+    digests against a uniform distribution (Eq. 16), not significant at 0.05.
+H4  Deterministic output - each input hashed ten times, DO (Eq. 18) = 100 %.
 
 Scope of conclusions
 --------------------
@@ -506,7 +506,7 @@ def configuration_consistency(
             temporary.cleanup()
 
 
-# ── Hash-behaviour tests of thesis Section 3.5 (Eq. 13–16) ──────────────────
+# ── Hash-behaviour tests of thesis Section 3.5 (Eq. 15–18) ──────────────────
 # Every digest below is computed through the optimized engine's stream path
 # (hash_stream_profile, profile "blake3_optimized": Table 7 buffer, physical-core
 # threads at 32 MiB and above), so the tests observe the optimized
@@ -537,7 +537,7 @@ def random_inputs(count: int, size: int, seed: int) -> List[bytes]:
 
 
 def collision_test(digests: Sequence[bytes]) -> Dict[str, Any]:
-    """Eq. 15: identical digests among the N digests of distinct inputs."""
+    """Eq. 17: identical digests among the N digests of distinct inputs."""
     n = len(digests)
     pairs = n * (n - 1) // 2
     counts: Dict[bytes, int] = {}
@@ -559,7 +559,7 @@ def collision_test(digests: Sequence[bytes]) -> Dict[str, Any]:
 
 
 def avalanche_test(inputs: Sequence[bytes], seed: int = 0xA11A1A) -> Dict[str, Any]:
-    """Eq. 13: flip one random bit in each input and compare the two digests."""
+    """Eq. 15: flip one random bit in each input and compare the two digests."""
     rng = random.Random(seed)
     effects: List[float] = []
     distances: List[int] = []
@@ -573,7 +573,7 @@ def avalanche_test(inputs: Sequence[bytes], seed: int = 0xA11A1A) -> Dict[str, A
         flipped = optimized_digest(bytes(changed))
         distance = sum((a ^ b).bit_count() for a, b in zip(original, flipped))
         distances.append(distance)
-        effects.append(distance / 256 * 100)  # Eq. 13
+        effects.append(distance / 256 * 100)  # Eq. 15
     if not effects:
         return {"procedure": "H2 avalanche effect test", "passed": False, "applicable": False,
                 "error": "no non-empty inputs"}
@@ -602,7 +602,7 @@ def avalanche_test(inputs: Sequence[bytes], seed: int = 0xA11A1A) -> Dict[str, A
 
 
 def distribution_test(digests: Sequence[bytes]) -> Dict[str, Any]:
-    """Eq. 14: chi-square of the digest byte values against a uniform distribution."""
+    """Eq. 16: chi-square of the digest byte values against a uniform distribution."""
     observed = [0] * 256
     for digest in digests:
         for value in digest:
@@ -628,7 +628,7 @@ def distribution_test(digests: Sequence[bytes]) -> Dict[str, Any]:
 
 
 def deterministic_test(inputs: Sequence[bytes], repetitions: int = REPETITIONS) -> Dict[str, Any]:
-    """Eq. 16: hash each input ``repetitions`` times; every repetition must be identical."""
+    """Eq. 18: hash each input ``repetitions`` times; every repetition must be identical."""
     identical = total = 0
     differing: List[int] = []
     for index, data in enumerate(inputs):

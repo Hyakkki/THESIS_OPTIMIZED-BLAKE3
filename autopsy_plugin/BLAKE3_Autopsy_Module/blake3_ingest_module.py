@@ -389,7 +389,7 @@ def _run_summaries(stats, readable_counter):
     """Per-data-source run results for the trials CSV and the report.
 
     ``readable_counter(data_source_id)`` returns the number of readable files
-    of that data source in the case database (Eq. 12 denominator).
+    of that data source in the case database (Eq. 14 denominator).
     """
     rows = stats.get("rows", [])
     code = _normalize_configuration(stats.get("configuration"))
@@ -1621,7 +1621,7 @@ def _comparison_hashes(
 
 
 def _apply_verification(row, code):
-    """Compare the evaluated digest with the verification passes (Eq. 11 input).
+    """Compare the evaluated digest with the verification passes (Eq. 13 input).
 
     BLAKE3 configurations (C0-C4) must equal the independent baseline BLAKE3
     digest. R1/R2 must equal their own algorithm's verification pass; their
@@ -2738,7 +2738,7 @@ def _generate_report(job_id):
         code = _normalize_configuration(stats.get("configuration"))
         configuration = CONFIGURATIONS[code]
         primary_label = configuration["label"]
-        # Run results per data source (Eq. 5, 11, 12) and the trials CSV row(s).
+        # Run results per data source (Eq. 5, 13, 14) and the trials CSV row(s).
         summaries = _run_summaries(stats, _readable_file_count)
         try:
             for summary in summaries:
@@ -3156,7 +3156,7 @@ def _generate_report(job_id):
                 "Verification pass: fixed 1&nbsp;MiB buffer, one thread, one request per "
                 "file, same BLAKE3 library",
                 baseline_totals,
-                "Digest agreement check (Eq. 11)",
+                "Digest agreement check (Eq. 13)",
             )
             + _comparison_row(
                 "SHA-256",
@@ -3366,7 +3366,7 @@ section{margin-top:22px}
 <div class="stat"><div class="stat-label">Errors / Skipped Files</div><div class="status-line"><span class="status-main %(issues_class)s">%(error_count)s errors, %(skipped_count)s skipped</span><span class="status-detail">%(issues_detail)s</span></div></div>
 </div>
 </section>
-<section id="run-configuration"><h2>Run Configuration</h2><p class="section-note">How this run was configured (thesis Tables 7 and 8) and its accuracy and completeness (Equations 11 and 12).</p>
+<section id="run-configuration"><h2>Run Configuration</h2><p class="section-note">How this run was configured (thesis Tables 7 and 8) and its accuracy and completeness (Equations 13 and 14).</p>
 <div class="panel"><table class="table-kv">
 <tr><th>Configuration</th><td>%(primary_label)s</td></tr>
 <tr><th>Policy</th><td>%(configuration_description)s</td></tr>
@@ -3375,8 +3375,8 @@ section{margin-top:22px}
 <tr><th>Autopsy file ingest threads</th><td>%(ingest_threads)s</td></tr>
 <tr><th>Verification passes</th><td>%(verification_text)s</td></tr>
 <tr><th>Readable files in the data source</th><td>%(readable_files)s</td></tr>
-<tr><th>Report completeness (Eq. 12)</th><td>%(completeness)s</td></tr>
-<tr><th>Digest agreement with baseline BLAKE3 (Eq. 11)</th><td>%(agreement)s</td></tr>
+<tr><th>Report completeness (Eq. 14)</th><td>%(completeness)s</td></tr>
+<tr><th>Digest agreement with baseline BLAKE3 (Eq. 13)</th><td>%(agreement)s</td></tr>
 <tr><th>Run CPU utilization (Eq. 5, files)</th><td>%(average_cpu)s</td></tr>
 <tr><th>Trials CSV</th><td>%(trials_csv)s</td></tr>
 </table></div>

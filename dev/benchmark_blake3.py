@@ -88,46 +88,52 @@ FORMULAS: List[Dict[str, str]] = [
      "expression": "s = √( Σ (x_i − x̄)² / (n − 1) )",
      "symbols": "x̄: mean of the trials (Eq. 7); n − 1: degrees of freedom.", "function": "describe"},
     {"id": "Eq. 9", "name": "95 % confidence interval",
-     "expression": "CI_95% = x̄ ± t_0.975,n−1 · s / √n",
-     "symbols": "t_0.975,n−1: critical value of the t distribution with n − 1 degrees of freedom.",
+     "expression": "CI_95% = x̄ ± t_crit · s / √n",
+     "symbols": "t_crit: critical value of the t distribution at the 0.975 level with n − 1 degrees "
+                "of freedom (2.045 for n = 30).",
      "function": "describe, t_ppf"},
     {"id": "Eq. 10", "name": "Coefficient of variation",
      "expression": "CV = s / x̄ × 100",
      "symbols": "s: Eq. 8; x̄: Eq. 7. CV above 10 % flags an unstable measurement.", "function": "describe"},
-    {"id": "Eq. 11", "name": "Digest agreement",
-     "expression": "A = digests matching baseline BLAKE3 / files hashed × 100",
+    {"id": "Eq. 11", "name": "Amdahl's Law",
+     "expression": "S_A(p) = 1 / ((1 − P) + P / p)",
+     "symbols": "S_A(p): expected speedup; P: portion of the work that can run in parallel; "
+                "p: number of threads. Solved for P from an observed speedup S: "
+                "P = (1 − 1/S) / (1 − 1/p).",
+     "function": "amdahl_speedup, amdahl_parallel_fraction"},
+    {"id": "Eq. 12", "name": "Effect size (paired, Cohen's d_z)",
+     "expression": "d_z = d̄ / s_d",
+     "symbols": "d_i = t_C0,i − t_Ck,i for trial block i; d̄, s_d: mean and standard deviation "
+                "of the paired differences; d_z > 0 means Ck is faster. Reported for every comparison, "
+                "including those tested with the Wilcoxon signed-rank test.",
+     "function": "cohens_d_paired"},
+    {"id": "Eq. 13", "name": "Digest agreement",
+     "expression": "DA = digests matching baseline BLAKE3 / files hashed × 100",
      "symbols": "Each digest of the evaluated configuration is compared with the digest of an "
                 "independent baseline BLAKE3 pass over the same file.", "function": "digest_agreement"},
-    {"id": "Eq. 12", "name": "Report completeness",
-     "expression": "C = files reported / readable files × 100",
+    {"id": "Eq. 14", "name": "Report completeness",
+     "expression": "RC = files reported / readable files × 100",
      "symbols": "Readable files: files of the data source in the case database, excluding "
                 "directories and unallocated/unused space blocks.", "function": "report_completeness"},
-    {"id": "Eq. 13", "name": "Avalanche effect",
+    {"id": "Eq. 15", "name": "Avalanche effect",
      "expression": "AE = HD(H(m), H(m′)) / 256 × 100",
-     "symbols": "HD: Hamming distance; m′: m with one bit flipped.",
+     "symbols": "HD: Hamming distance between the digests of input m and its one-bit-modified "
+                "copy m′; expected close to 50 %.",
      "function": "blake3_validation.avalanche_test"},
-    {"id": "Eq. 14", "name": "Chi-square statistic",
+    {"id": "Eq. 16", "name": "Chi-square statistic",
      "expression": "χ² = Σ_{i=1}^{256} (O_i − E_i)² / E_i",
-     "symbols": "O_i, E_i: observed and expected frequency of digest byte value i − 1.",
+     "symbols": "O_i, E_i: observed and expected count of digest byte value i − 1. For 10,000 "
+                "digests (320,000 bytes) E_i = 1,250; df = 255; critical value 293.25 at 0.05.",
      "function": "blake3_validation.distribution_test, chi_square_sf"},
-    {"id": "Eq. 15", "name": "Collision rate",
+    {"id": "Eq. 17", "name": "Collision rate",
      "expression": "CR = collisions found / (N (N − 1) / 2)",
-     "symbols": "N: number of digests compared.",
+     "symbols": "N: number of digests compared. Detects implementation faults (e.g. a reused "
+                "buffer); not a measure of cryptographic strength.",
      "function": "blake3_validation.collision_test"},
-    {"id": "Eq. 16", "name": "Deterministic output",
-     "expression": "D = identical repeated digests / repetitions × 100",
+    {"id": "Eq. 18", "name": "Deterministic output",
+     "expression": "DO = identical repeated digests / repetitions × 100",
      "symbols": "Each input is hashed ten times; a repetition is identical when it equals the "
                 "first digest of that input.", "function": "blake3_validation.deterministic_test"},
-    {"id": "Eq. 17", "name": "Amdahl's Law",
-     "expression": "S(p) = 1 / ((1 − P) + P / p)",
-     "symbols": "P: portion of the work that can run in parallel; p: number of threads. "
-                "Solved for P from an observed speedup: P = (1 − 1/S) / (1 − 1/p).",
-     "function": "amdahl_speedup, amdahl_parallel_fraction"},
-    {"id": "Eq. 18", "name": "Effect size (paired)",
-     "expression": "d = d̄ / s_d",
-     "symbols": "d_i = t_C0,i − t_Ck,i for trial block i; d̄, s_d: mean and standard deviation "
-                "of the paired differences.",
-     "function": "cohens_d_paired"},
     {"id": "Eq. 19", "name": "Weighted mean (expert survey)",
      "expression": "WM = Σ f_i x_i / N",
      "symbols": "f_i: number of experts who chose rating x_i; N: total responses. Interpreted "
@@ -147,19 +153,22 @@ Summary. The trials of each configuration are summarized by the mean (Eq. 7),
 sample standard deviation (Eq. 8), 95 % confidence interval with the t critical
 value (Eq. 9) and coefficient of variation (Eq. 10).
 
-Comparison with C0. For each configuration Ck the paired differences
+Comparison with C0. For each disk image, separately for the readable files and
+the complete evidence source, and for each configuration Ck the paired differences
 d_i = t_C0,i − t_Ck,i in execution time are tested for normality with the
 Shapiro–Wilk test. When the differences are normal (p ≥ 0.05) a paired t-test is
-used, otherwise the Wilcoxon signed-rank test. The Holm correction is applied
-across the comparisons with C0 at the 0.05 level of significance. Effect size is
-d = d̄ / s_d (Eq. 18). Improvement is expressed as speedup (Eq. 3) and percent
+used, otherwise the Wilcoxon signed-rank test. Within each disk image and timing
+scope, the Holm correction is applied to the four comparisons of C1 to C4 with C0
+at the 0.05 level of significance. Effect size is Cohen's d_z = d̄ / s_d (Eq. 12),
+reported for every comparison. Improvement is expressed as speedup (Eq. 3) and percent
 reduction (Eq. 4) of the mean execution times.
 
 Decision rule. Ck is reported as significantly faster (slower) than C0 when the
 Holm-adjusted p < 0.05 and the mean paired difference is positive (negative).
 
 Multithreading. Speedups of multithreaded configurations are interpreted with
-Amdahl's Law (Eq. 17).
+Amdahl's Law (Eq. 11); the parallel portion P implied by each observed
+speedup is obtained by solving Eq. 11 for P.
 
 Stability. A configuration whose CV exceeds 10 %, or whose mean time is below
 10 ms, is flagged for re-measurement.
@@ -170,7 +179,7 @@ any disagreement aborts the benchmark instead of producing timing results.
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Performance indicators (Eq. 1, 3, 4, 17)
+# Performance indicators (Eq. 1, 3, 4, 11)
 # ─────────────────────────────────────────────────────────────────────────────
 
 def throughput_mib_s(byte_count: float, seconds: float) -> float:
@@ -193,24 +202,24 @@ def percent_time_reduction(baseline_time: float, configuration_time: float) -> O
 
 
 def amdahl_speedup(parallel_fraction: float, threads: int) -> float:
-    """Eq. 17."""
+    """Eq. 11."""
     return 1.0 / ((1.0 - parallel_fraction) + parallel_fraction / float(threads))
 
 
 def amdahl_parallel_fraction(observed_speedup: Optional[float], threads: int) -> Optional[float]:
-    """Eq. 17 solved for P: the parallel portion implied by an observed speedup."""
+    """Eq. 11 solved for P: the parallel portion implied by an observed speedup."""
     if not observed_speedup or observed_speedup <= 0 or threads <= 1:
         return None
     return (1.0 - 1.0 / observed_speedup) / (1.0 - 1.0 / float(threads))
 
 
 def digest_agreement(matching: int, hashed: int) -> Optional[float]:
-    """Eq. 11."""
+    """Eq. 13."""
     return 100.0 * matching / hashed if hashed else None
 
 
 def report_completeness(reported: int, readable: int) -> Optional[float]:
-    """Eq. 12."""
+    """Eq. 14."""
     return 100.0 * reported / readable if readable else None
 
 
@@ -341,7 +350,7 @@ def describe(values: Sequence[float]) -> Dict[str, Any]:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Inferential statistics (Shapiro–Wilk, paired t, Wilcoxon, Holm, Eq. 18)
+# Inferential statistics (Shapiro–Wilk, paired t, Wilcoxon, Holm, Eq. 12)
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _poly(coefficients: Sequence[float], x: float) -> float:
@@ -494,7 +503,7 @@ def wilcoxon_signed_rank(
 
 
 def cohens_d_paired(baseline: Sequence[float], configuration: Sequence[float]) -> Dict[str, Any]:
-    """Eq. 18: d = d̄ / s_d with conventional magnitude labels (Cohen, 1988)."""
+    """Eq. 12: Cohen's d_z = d̄ / s_d with conventional magnitude labels."""
     differences = [float(a) - float(b) for a, b in zip(baseline, configuration)]
     if len(differences) < 2:
         return {"d": None, "magnitude": "n/a"}
@@ -615,7 +624,7 @@ def interpret_weighted_mean(value: float) -> str:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Chi-square distribution (Eq. 14)
+# Chi-square distribution (Eq. 16)
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _lower_gamma_series(a: float, x: float) -> float:
@@ -863,14 +872,11 @@ def run_configuration_trials(
     runs: List[Dict[str, Any]] = []
     per_file: List[Dict[str, Any]] = []
     with EngineSession(engine_command) as session:
-        engine_info = dict(session.engine_info)
         def execute(configuration: Dict[str, Any], block: int, position: int, warmup: bool) -> None:
             _check_cancel(cancel)
+            started = time.perf_counter_ns()
             results = session.hash_set(files, configuration)
-            # Same definition as the Autopsy module's file_hashing_ms: the sum of
-            # the timed requests (each after its untimed warm-up read), with a
-            # batch's round trip counted once.
-            elapsed_s = max(1e-9, sum(float(r.get("end_to_end_ms") or 0.0) for r in results) / 1000.0)
+            elapsed_s = max(1e-9, (time.perf_counter_ns() - started) / 1e9)
             reference = expected[configuration["algorithm"]]
             for path, result, digest in zip(files, results, reference):
                 if result.get("status") != "ok" or result.get("digest") != digest:
@@ -942,8 +948,6 @@ def run_configuration_trials(
                 "threads": cores, "observed_speedup": comparison["speedup"],
                 "parallel_fraction": amdahl_parallel_fraction(comparison["speedup"], cores)}
     warnings = _warnings_for(summary, labels)
-    if engine_info.get("note"):
-        warnings.append(engine_info["note"])
     if trials < DEFAULT_TRIALS:
         warnings.append("%d trials per configuration; the thesis protocol uses %d."
                         % (trials, DEFAULT_TRIALS))
@@ -958,15 +962,13 @@ def run_configuration_trials(
         "experiment": "Table 8 configurations on one evidence file set (Section 3.5)",
         "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "host": host_information(),
-        "engine": engine_info,
         "design": {
             "trials_per_configuration": trials, "warmup_blocks": warmups,
             "order": "rotated in each trial block", "pairing": "by trial block",
-            "timing_scope": "sum of the timed requests for the whole file set, each after an untimed "
-                            "warm-up read, batch round trips counted once — the Autopsy module's "
-                            "file_hashing_ms (Eq. 2)",
+            "timing_scope": "first request to last response for the whole file set, through the "
+                            "engine data stream (Eq. 2)",
             "tests": "Shapiro-Wilk on paired differences, then paired t-test or Wilcoxon signed-rank; "
-                     "Holm over the comparisons with C0; d = mean(d)/s_d (Eq. 18)",
+                     "Holm over the comparisons with C0; d_z = mean(d)/s_d (Eq. 12)",
             "simd": detected_simd_tier() + " — identical in every configuration (not a technique)",
             "transfer": "adaptive configurations: %s (engine reads with its Table 7 buffer); "
                         "read-ahead %s — same rules as the Autopsy module"
@@ -1101,7 +1103,7 @@ def analyze_autopsy_trials(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
 
     For every disk image: Eq. 7–10 summaries for each configuration; C1–C4 are
     compared with C0 on trials paired by trial block (Shapiro–Wilk → paired t
-    or Wilcoxon; Holm over the four comparisons; Eq. 3, 4, 18); R1/R2 are
+    or Wilcoxon; Holm over the four comparisons; Eq. 3, 4, 12); R1/R2 are
     summarized as reference points. When a configuration has more than one row
     for the same trial block, the most recent row is used and a warning is added.
     """

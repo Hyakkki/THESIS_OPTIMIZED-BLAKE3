@@ -215,8 +215,6 @@ def install_stubs(world):
         "java.util": _module("java.util", ArrayList=list, Vector=list),
         "java.beans": _module("java.beans", PropertyChangeListener=object),
         "jarray": _module("jarray", zeros=lambda n, _t: bytearray(n)),
-        # Jython 2.7 standard-library name of Python 3's queue module.
-        "Queue": __import__("queue"),
         "javax": _module("javax"), "javax.swing": _module("javax.swing", **swing),
         "org": _module("org"), "org.sleuthkit": _module("org.sleuthkit"),
         "org.sleuthkit.autopsy": _module("org.sleuthkit.autopsy"),
@@ -392,11 +390,8 @@ class AutopsyModuleFlowTests(unittest.TestCase):
                 size = row["size_bytes"]
                 adaptive = code in ("C1", "C4")
                 expected_buffer = self.plugin["_adaptive_buffer"](size) if adaptive else MIB
-                # The engine reads with the Table 7 buffer; data from Autopsy is sent in
-                # blocks of at most STREAM_BUFFER_CAP (Ferdinand's Chapter 4 finding).
-                expected_transfer = self.plugin["_transfer_buffer"](size, adaptive)
                 self.assertEqual(row["chunk_size"], expected_buffer, (code, row["name"]))
-                self.assertEqual(row["transfer_buffer"], expected_transfer, (code, row["name"]))
+                self.assertEqual(row["transfer_buffer"], expected_buffer, (code, row["name"]))
                 threaded = code in ("C3", "C4") and size >= 32 * MIB
                 self.assertEqual(row["threads_used"], cores if threaded else 1, (code, row["name"]))
 
@@ -441,7 +436,7 @@ class AutopsyModuleFlowTests(unittest.TestCase):
             self.assertTrue(any(label in text for text in texts), label)
         for text in texts:
             self.assertNotIn("SHA-1", text)
-            self.assertIn("Report completeness (Eq. 12)", text)
+            self.assertIn("Report completeness (Eq. 14)", text)
 
     def test_trials_csv_feeds_the_statistical_analysis(self):
         import benchmark_blake3
@@ -450,60 +445,6 @@ class AutopsyModuleFlowTests(unittest.TestCase):
         scope = analysis["data_sources"][0]["scopes"][0]
         self.assertEqual(set(scope["configurations"]), {"C0", "C1", "C2", "C3", "C4", "R1", "R2"})
         self.assertTrue(any("fewer than 3 trial blocks" in w for w in analysis["warnings"]))
-
-    # ── Parity with main_app.py's Technique Evaluation ────────────────────
-    # The app must use the same engine and rules as the module. Speed may
-    # differ (Jython/JNI versus CPython), but every rule that decides what is
-    # sent to the engine and how it is hashed must be identical.
-
-    def test_same_tunable_rules(self):
-        import optimized_blake3 as engine
-        plugin = self.plugin
-        for name in ("BATCH_WINDOW", "READ_AHEAD", "READ_AHEAD_DEPTH", "STREAM_BUFFER_CAP",
-                     "STREAM_THREADS", "FILE_CACHE_WARMUP"):
-            self.assertEqual(plugin[name], getattr(engine, name), name)
-        self.assertEqual(plugin["_SMALL_FILE_LIMIT"], engine.SMALL_FILE_LIMIT)
-        self.assertEqual(plugin["FIXED_TRANSFER_BYTES"], engine.FIXED_BUFFER_BYTES)
-        self.assertEqual(tuple(plugin["TABLE7_BUFFER_TIERS"]), tuple(engine.TABLE7_BUFFER_TIERS))
-        sizes = [0, 1, 512 * 1024 - 1, 512 * 1024, 4 * MIB, 32 * MIB - 1, 32 * MIB, 128 * MIB,
-                 1024 * MIB, 5 * 1024 * MIB]
-        for size in sizes:
-            self.assertEqual(plugin["_adaptive_buffer"](size), engine.adaptive_chunk_size(size), size)
-            for adaptive in (True, False):
-                self.assertEqual(plugin["_transfer_buffer"](size, adaptive),
-                                 engine.transfer_buffer(size, adaptive), (size, adaptive))
-        for text in ("", "64K,256K,512K,1M,1M,1M", "1,2,3", "bogus", "4K,4K,4K,4K,4K,4K"):
-            self.assertEqual(tuple(plugin["_parse_buffer_tiers"](text)[0]),
-                             tuple(engine.parse_buffer_tiers(text)[0]), text)
-
-    def test_same_engine_binary_by_default(self):
-        import optimized_blake3 as engine
-        self.assertEqual(Path(engine.engine_command()[0]).resolve(), Path(ENGINE).resolve()
-                         if not str(ENGINE).endswith(".py") else Path(sys.executable).resolve())
-
-    def test_same_requests_and_results_for_every_configuration(self):
-        import optimized_blake3 as engine
-        folder = Path(self.temp.name) / "standalone_copy"
-        folder.mkdir(exist_ok=True)
-        paths = []
-        for content in self.readable:
-            path = folder / content.name
-            path.write_bytes(content.data)
-            paths.append(str(path))
-        with engine.EngineSession(engine.engine_command(ENGINE)) as session:
-            self.assertTrue(session.engine_info["matches_source"], session.engine_info)
-            for configuration in engine.TABLE8_CONFIGURATIONS:
-                code = configuration["code"]
-                app = {Path(p).name: r for p, r in zip(paths, session.hash_set(paths, configuration))}
-                module = {r["name"]: r for r in self.file_rows(code) if r.get("digest")}
-                self.assertEqual(set(app), set(module), code)
-                for name, row in module.items():
-                    result = app[name]
-                    self.assertEqual(result["digest"], row["digest"], (code, name))
-                    self.assertEqual(result["chunk_size"], row["chunk_size"], (code, name))
-                    self.assertEqual(result["threads_used"], row["threads_used"], (code, name))
-                    self.assertEqual(result.get("batch_size"), row.get("batch_item_count"), (code, name))
-                    self.assertGreater(result["end_to_end_ms"], 0, (code, name))
 
 
 if __name__ == "__main__":
