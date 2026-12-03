@@ -28,6 +28,12 @@ Test switches (environment variables, tuning only):
   BLAKE3_READ_AHEAD      0 turns read-ahead off
   BLAKE3_BUFFER_TIERS    six buffer sizes replacing Table 7
   BLAKE3_FILE_CACHE_WARMUP  0 turns the per-file warm-up read off
+  BLAKE3_STALL_TIMEOUT   seconds without progress before the engine is
+                         restarted (300)
+  BLAKE3_PAD_LIMIT       largest unread remainder sent as zeros to keep the
+                         data stream in step after a read error (64 MiB)
+  BLAKE3_WARMUP_MAX_BYTES  largest input given an untimed warm-up read
+                         (default: half of physical memory)
 
 Install this file, optimized_blake3_hasher.exe and autopsy-logo.png together in
 one Autopsy Python module directory.
@@ -80,8 +86,8 @@ from org.sleuthkit.datamodel import TskData
 
 
 MODULE_NAME = "Optimized BLAKE3 Hasher"
-MODULE_VERSION = "5.3.0"
-MODULE_BUILD = "2026-11-29-same-phase-passes-r6"
+MODULE_VERSION = "5.5.0"
+MODULE_BUILD = "2026-11-30-robust-recovery-r7"
 KNOWN_EMPTY = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
 MAX_REPORT_ROWS = 100000
 
@@ -138,6 +144,48 @@ READ_AHEAD_DEPTH = 3
 # Test switch: cap the engine's native threads (0 = Table 7 policy). Passed to
 # the engine as --threads, an option every engine build supports.
 STREAM_THREADS = _environment_integer("BLAKE3_STREAM_THREADS", 0, minimum=0)
+
+# ── Recovery settings ───────────────────────────────────────────────────────
+# A request that makes no progress (no bytes written to the engine, no result
+# read back) for this many seconds is treated as stalled: a watchdog kills the
+# engine, which unblocks the waiting call, and the engine is restarted.
+STALL_TIMEOUT_S = _environment_integer("BLAKE3_STALL_TIMEOUT", 300, minimum=10)
+# When Autopsy cannot read part of an input, the rest of the declared size (up
+# to this limit) is sent as zeros so the engine finishes the request and the
+# data stream stays in step. That digest is discarded and the input is
+# reported as unreadable. Larger remainders restart the engine instead.
+PAD_LIMIT_BYTES = _environment_integer(
+    "BLAKE3_PAD_LIMIT", 64 * 1024 * 1024, minimum=0)
+# After this many failed restarts in a row the engine is marked unavailable and
+# every later request fails at once, so the ingest job still finishes.
+MAX_RESTART_FAILURES = 3
+# Bridge errors that mean "Autopsy could not read the content".
+UNREADABLE_PREFIXES = ("SHORT_READ", "AUTOPSY_READ_ERROR", "AUTOPSY_READ_TIMEOUT")
+
+
+def _physical_memory_bytes():
+    try:
+        from java.lang.management import ManagementFactory
+        bean = ManagementFactory.getOperatingSystemMXBean()
+        for name in ("getTotalMemorySize", "getTotalPhysicalMemorySize"):
+            method = getattr(bean, name, None)
+            if method is not None:
+                value = int(method())
+                if value > 0:
+                    return value
+    except Exception:
+        pass
+    return None
+
+
+# A warm-up read only helps when the data fits in memory. A 500 GB image is
+# read from disk again by the timed pass anyway, so warming it only doubles the
+# reading time. Inputs above this size skip the warm-up.
+_PHYSICAL_MEMORY = _physical_memory_bytes()
+WARMUP_MAX_BYTES = _environment_integer(
+    "BLAKE3_WARMUP_MAX_BYTES",
+    (_PHYSICAL_MEMORY // 2) if _PHYSICAL_MEMORY else 8 * 1024 * 1024 * 1024,
+    minimum=0)
 
 # ── Batch IPC tunables ───────────────────────────────────────────────────────
 # Number of small files queued per ingest thread before flushing one IPC batch.
@@ -277,6 +325,9 @@ AUTOPSY_TRIAL_COLUMNS = (
     # _append_trial_rows): "table7" unless BLAKE3_BUFFER_TIERS was set, so
     # tuning runs can never be pooled with Table 7 trials by accident.
     "buffer_tiers",
+    # Added in 5.5.0: recovery counters, so a run that needed an engine
+    # restart or a batch re-send can be excluded from the trials.
+    "engine_restarts", "batch_fallbacks", "unreadable_items",
 )
 
 
@@ -303,12 +354,39 @@ class _Cancelled(Exception):
         self.offset = offset
 
 
+class _ReadFailure(Exception):
+    """Autopsy could not supply the declared bytes (read error or short read)."""
+
+    def __init__(self, offset, detail):
+        Exception.__init__(self, detail)
+        self.offset = offset
+        self.detail = detail
+
+
+class _PipeError(Exception):
+    """The data stream to the engine failed or the engine stopped answering."""
+
+
+def _is_cancelled(context):
+    if context is None:
+        return False
+    try:
+        return bool(context.isJobCancelled())
+    except Exception:
+        return False
+
+
+def _warmup_allowed(enabled, size_bytes):
+    return bool(enabled) and 0 < int(size_bytes) <= WARMUP_MAX_BYTES
+
+
 def _warm_content(sidecar, content, size_bytes):
     """Untimed read of one file so its timed request starts from a warm cache.
 
-    Never raises: a failed warm-up only means the timed read is cold.
+    Never raises: a failed or skipped warm-up only means the timed read is
+    cold. Skipped for inputs larger than WARMUP_MAX_BYTES.
     """
-    if not FILE_CACHE_WARMUP or int(size_bytes) <= 0:
+    if not _warmup_allowed(FILE_CACHE_WARMUP, size_bytes):
         return False
     buffer = sidecar._buffer(FIXED_TRANSFER_BYTES)
     offset = 0
@@ -455,7 +533,12 @@ def _run_summaries(stats, readable_counter):
                                    for r in source_rows] or [0]) or "",
             "module_version": MODULE_VERSION,
             "engine_sha256": stats.get("engine_sha256", ""),
-            "buffer_tiers": _buffer_tiers_csv_value(),
+                        "buffer_tiers": _buffer_tiers_csv_value(),
+            "engine_restarts": stats.get("engine_restarts", 0),
+            "batch_fallbacks": stats.get("batch_fallbacks", 0),
+            "unreadable_items": len([
+                r for r in source_rows
+                if str(r.get("error", "")).startswith(UNREADABLE_PREFIXES)]),
         })
     return summaries
 
@@ -789,19 +872,52 @@ def _engine_path():
 
 
 class _Sidecar(object):
+    """One engine process and its persistent data stream.
+
+    Recovery rules (no call blocks forever, and one bad file never stops the
+    ingest job):
+
+    * read error or short read from Autopsy: the rest of the declared size (up
+      to PAD_LIMIT_BYTES) is sent as zeros, so the engine finishes the request
+      and the stream stays in step; that digest is discarded and the input is
+      reported as unreadable;
+    * any failure that leaves the stream out of step (write error, cancel, a
+      remainder too large to pad, no or invalid answer): the engine is
+      restarted and re-validated; results of a half-sent request are never
+      awaited;
+    * a batch that fails this way is re-sent one file at a time;
+    * a watchdog kills an engine that makes no progress for STALL_TIMEOUT_S
+      seconds, which unblocks the waiting call;
+    * after MAX_RESTART_FAILURES failed restarts in a row the engine is marked
+      unavailable and every later request fails at once.
+    """
+
     def __init__(self, path):
         self.path = path
         self.process = None
         self.output = None
         self.input = None
         self.restart_count = 0
-        # Transfer buffers by size, allocated once per engine connection and
-        # refilled for every request (the engine side already does the same;
-        # thesis Section 3.4 describes a buffer that is allocated once).
+        self.recovered_reads = 0
+        self.batch_fallbacks = 0
+        self.last_batch_recovered = False
+        self.dead = False
+        self._restart_failures = 0
+        # Transfer buffers by size, allocated once per engine connection.
         self._buffers = {}
         # Read-ahead buffers by size (READ_AHEAD_DEPTH each), allocated once.
         self._ahead_buffers = {}
+        self._zero = None
+        self._busy = False
+        self._stalled = False
+        self._closed = False
+        self._last_activity = time.time()
         self._start()
+        watchdog = threading.Thread(target=self._watch, name="blake3-engine-watchdog")
+        watchdog.setDaemon(True)
+        watchdog.start()
+
+    # ── process management ──────────────────────────────────────────────────
 
     def _buffer(self, size):
         size = max(1, int(size))
@@ -811,16 +927,31 @@ class _Sidecar(object):
             self._buffers[size] = buffer
         return buffer
 
+    def _touch(self):
+        self._last_activity = time.time()
+
+    def _watch(self):
+        """Kill an engine that makes no progress, so a blocked call returns."""
+        while not self._closed:
+            time.sleep(2.0)
+            try:
+                if self._busy and time.time() - self._last_activity > STALL_TIMEOUT_S:
+                    self._stalled = True
+                    process = self.process
+                    if process is not None:
+                        process.destroy()
+                    self._touch()
+            except Exception:
+                pass
+
     def _start(self):
         command = [self.path, "--server"]
         # Test switch: cap the engine's native threads for this ingest job.
-        # Uses the engine's existing --threads option, so no rebuild is needed.
         if STREAM_THREADS:
             command += ["--threads", str(STREAM_THREADS)]
         builder = ProcessBuilder(command)
         # Nothing reads the engine's stderr and a Windows pipe holds only a few
-        # KiB, so an engine writing warnings there would block mid-request.
-        # Send it to a log file instead (ProcessBuilder.Redirect, Java 7+).
+        # KiB, so send it to a log file instead (ProcessBuilder.Redirect, Java 7+).
         try:
             log_path = os.path.join(str(System.getProperty("java.io.tmpdir")),
                                     "blake3_engine_stderr.log")
@@ -830,54 +961,33 @@ class _Sidecar(object):
         self.process = builder.start()
         self.output = self.process.getOutputStream()
         self.input = BufferedReader(InputStreamReader(self.process.getInputStream()))
+        self._stalled = False
+        self._touch()
 
     def _stop(self):
-        try:
-            if self.output is not None:
-                self.output.close()
-        except Exception:
-            pass
-        try:
-            if self.input is not None:
-                self.input.close()
-        except Exception:
-            pass
-        try:
-            if self.process is not None:
-                self.process.destroy()
-        except Exception:
-            pass
-        self.output = None
-        self.input = None
-        self.process = None
+        """Kill the engine first, then close the streams.
 
-    def _restart_and_validate(self):
-        """Reset a desynchronized request stream and re-run the known vector."""
-        self._stop()
-        self._start()
-        self.restart_count += 1
-        count, result, error = self.hash_content(
-            _EmptyContent(), 0, profile="blake3_optimized", _recover=False
-        )
-        digest = str(result.get("digest", "")).lower() if result else ""
-        if (
-            error
-            or result is None
-            or result.get("status") != "ok"
-            or digest != KNOWN_EMPTY
-        ):
-            self._stop()
-            raise IOError(error or "restart self-test failed")
-
-    def _failed_request(self, offset, message, recover):
-        detail = str(message)
-        if recover:
+        Closing the output first could block on a full pipe when the engine is
+        no longer reading; once the process is gone every close returns at once.
+        """
+        process, self.process = self.process, None
+        output, self.output = self.output, None
+        reader, self.input = self.input, None
+        if process is not None:
             try:
-                self._restart_and_validate()
-                detail += "; ENGINE_RESTARTED_AND_SELF_TESTED"
-            except Exception as exc:
-                detail += "; ENGINE_RESTART_FAILED: " + str(exc)
-        return offset, None, detail
+                kill = getattr(process, "destroyForcibly", None)
+                if kill is not None:
+                    kill()
+                else:
+                    process.destroy()
+            except Exception:
+                pass
+        for stream in (output, reader):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
     def alive(self):
         try:
@@ -885,79 +995,124 @@ class _Sidecar(object):
         except Exception:
             return False
 
-    def hash_content(
-            self,
-            content,
-            size_bytes,
-            context=None,
-            progress=None,
-            profile="blake3_optimized",
-            _recover=True,
-            adaptive_transfer=True):
-        size_bytes = int(size_bytes)
-        chunk_size = _transfer_buffer(size_bytes, adaptive_transfer)
-        request = json.dumps({
-            "size": size_bytes,
-            "profile": str(profile),
-        })
-        header = JString(request + "\n").getBytes("US-ASCII")
-        offset = 0
+    def _restart_and_validate(self):
+        """Start a fresh engine and check it against the empty-input vector."""
+        self._stop()
+        if self.dead:
+            raise IOError("engine unavailable")
         try:
-            self.output.write(header)
-            if _uses_read_ahead(size_bytes, adaptive_transfer):
-                offset = self._send_read_ahead(
-                    content, size_bytes, chunk_size, context, progress)
-            else:
-                buffer = self._buffer(chunk_size)
-                while offset < size_bytes:
-                    if context is not None:
-                        try:
-                            if context.isJobCancelled():
-                                return self._failed_request(
-                                    offset, "CANCELLED", _recover
-                                )
-                        except Exception:
-                            pass
-                    requested = min(chunk_size, size_bytes - offset)
-                    count = content.read(buffer, offset, requested)
-                    if count <= 0:
-                        break
-                    self.output.write(buffer, 0, count)
-                    offset += count
-                    if progress is not None:
-                        progress(offset, size_bytes)
-        except _Cancelled as cancelled:
-            return self._failed_request(cancelled.offset, "CANCELLED", _recover)
+            self._start()
+            self.restart_count += 1
+            count, result, error = self.hash_content(
+                _EmptyContent(), 0, profile="blake3_optimized", _recover=False)
+            digest = str(result.get("digest", "")).lower() if result else ""
+            if (error or result is None or result.get("status") != "ok"
+                    or digest != KNOWN_EMPTY):
+                raise IOError(error or "restart self-test failed")
+        except Exception:
+            self._stop()
+            self._restart_failures += 1
+            if self._restart_failures >= MAX_RESTART_FAILURES:
+                self.dead = True
+            raise
+        self._restart_failures = 0
+
+    def _ready(self, recover):
+        """None when the engine can take a request, else the reason it cannot."""
+        if self.dead:
+            return ("ENGINE_UNAVAILABLE (%d restarts in a row failed)"
+                    % MAX_RESTART_FAILURES)
+        if self.alive() and self.output is not None and self.input is not None:
+            return None
+        if not recover:
+            return "ENGINE_NOT_RUNNING"
+        try:
+            self._restart_and_validate()
+            return None
         except Exception as exc:
-            return self._failed_request(
-                offset, "AUTOPSY_STREAM_IO_ERROR: " + str(exc), _recover
-            )
-        if offset != size_bytes:
-            return self._failed_request(
-                offset,
-                "SHORT_READ (%d of %d bytes)" % (offset, size_bytes),
-                _recover,
-            )
+            return "ENGINE_RESTART_FAILED: " + str(exc)
+
+    def _failed_request(self, offset, message, recover):
+        """The stream is out of step: restart (or stop) the engine, never wait."""
+        detail = str(message)
+        if self._stalled:
+            detail += "; ENGINE_STALLED (no progress for %d s)" % STALL_TIMEOUT_S
+            self._stalled = False
+        if recover:
+            try:
+                self._restart_and_validate()
+                detail += "; ENGINE_RESTARTED_AND_SELF_TESTED"
+            except Exception as exc:
+                detail += "; ENGINE_RESTART_FAILED: " + str(exc)
+        else:
+            self._stop()
+        return offset, None, detail
+
+    # ── stream primitives (raise _PipeError on any stream failure) ───────────
+
+    def _write(self, data, start=None, count=None):
+        try:
+            if start is None:
+                self.output.write(data)
+            else:
+                self.output.write(data, start, count)
+        except Exception as exc:
+            raise _PipeError(str(exc))
+        self._touch()
+
+    def _flush(self):
         try:
             self.output.flush()
+        except Exception as exc:
+            raise _PipeError(str(exc))
+        self._touch()
+
+    def _read_line(self):
+        try:
             line = self.input.readLine()
         except Exception as exc:
-            return self._failed_request(
-                offset, "ENGINE_RESPONSE_IO_ERROR: " + str(exc), _recover
-            )
-        if not line:
-            return self._failed_request(offset, "NO_ENGINE_RESPONSE", _recover)
-        try:
-            return offset, json.loads(str(line)), None
-        except Exception:
-            return self._failed_request(offset, "INVALID_ENGINE_RESPONSE", _recover)
+            raise _PipeError(str(exc))
+        self._touch()
+        return line
+
+    def _pad(self, remaining):
+        """Send zeros so the engine receives the full declared size."""
+        if self._zero is None:
+            self._zero = zeros(FIXED_TRANSFER_BYTES, 'b')
+        while remaining > 0:
+            count = min(remaining, len(self._zero))
+            self._write(self._zero, 0, count)
+            remaining -= count
+
+    def _send_body(self, content, size_bytes, chunk_size, context, progress, read_ahead):
+        """Send exactly size_bytes, or raise _ReadFailure, _Cancelled or _PipeError."""
+        if read_ahead:
+            return self._send_read_ahead(content, size_bytes, chunk_size, context, progress)
+        buffer = self._buffer(chunk_size)
+        offset = 0
+        while offset < size_bytes:
+            if _is_cancelled(context):
+                raise _Cancelled(offset)
+            requested = min(chunk_size, size_bytes - offset)
+            try:
+                count = content.read(buffer, offset, requested)
+            except Exception as exc:
+                raise _ReadFailure(
+                    offset, "AUTOPSY_READ_ERROR at byte %d: %s" % (offset, exc))
+            if count <= 0:
+                raise _ReadFailure(
+                    offset, "SHORT_READ (%d of %d bytes)" % (offset, size_bytes))
+            self._write(buffer, 0, count)
+            offset += count
+            if progress is not None:
+                progress(offset, size_bytes)
+        return offset
 
     def _send_read_ahead(self, content, size_bytes, chunk_size, context, progress):
         """Write chunks to the engine while a helper thread reads the next ones.
 
         Chunks are written strictly in order, so the bytes the engine sees (and
-        the digest) are identical to the sequential path. Returns the number of
-        bytes sent; fewer than size_bytes means Autopsy returned a short read.
+        the digest) are identical to the sequential path.
         """
         buffers = self._ahead_buffers.get(chunk_size)
         if buffers is None:
@@ -991,19 +1146,21 @@ class _Sidecar(object):
         sent = 0
         try:
             while True:
-                kind, item, count = full.get()
+                try:
+                    kind, item, count = full.get(True, 1.0)
+                except Queue.Empty:
+                    if time.time() - self._last_activity > STALL_TIMEOUT_S:
+                        raise _ReadFailure(
+                            sent, "AUTOPSY_READ_TIMEOUT (no data for %d s)" % STALL_TIMEOUT_S)
+                    continue
                 if kind == "end":
                     break
                 if kind == "error":
-                    raise IOError(item)
-                if context is not None:
-                    try:
-                        cancelled = context.isJobCancelled()
-                    except Exception:
-                        cancelled = False
-                    if cancelled:
-                        raise _Cancelled(sent)
-                self.output.write(item, 0, count)
+                    raise _ReadFailure(
+                        sent, "AUTOPSY_READ_ERROR at byte %d: %s" % (sent, item))
+                if _is_cancelled(context):
+                    raise _Cancelled(sent)
+                self._write(item, 0, count)
                 sent += count
                 free.put(item)
                 if progress is not None:
@@ -1016,7 +1173,164 @@ class _Sidecar(object):
                 # The reader is still inside content.read(); never hand its
                 # buffers to the next request.
                 self._ahead_buffers.pop(chunk_size, None)
+        if sent < size_bytes:
+            raise _ReadFailure(sent, "SHORT_READ (%d of %d bytes)" % (sent, size_bytes))
         return sent
+
+    # ── requests ─────────────────────────────────────────────────────────────
+
+    def hash_content(
+            self,
+            content,
+            size_bytes,
+            context=None,
+            progress=None,
+            profile="blake3_optimized",
+            _recover=True,
+            adaptive_transfer=True):
+        """Hash one input in one request; returns (bytes_sent, result, error).
+
+        Never blocks forever and never leaves the data stream out of step.
+        """
+        size_bytes = int(size_bytes)
+        problem = self._ready(_recover)
+        if problem:
+            return 0, None, problem
+        chunk_size = _transfer_buffer(size_bytes, adaptive_transfer)
+        header = JString(json.dumps({"size": size_bytes, "profile": str(profile)})
+                         + "\n").getBytes("US-ASCII")
+        offset = 0
+        read_error = None
+        line = None
+        self._busy = True
+        self._touch()
+        try:
+            try:
+                self._write(header)
+                try:
+                    offset = self._send_body(
+                        content, size_bytes, chunk_size, context, progress,
+                        _uses_read_ahead(size_bytes, adaptive_transfer))
+                except _ReadFailure as failure:
+                    offset = failure.offset
+                    read_error = failure.detail
+                    remaining = size_bytes - offset
+                    if remaining > PAD_LIMIT_BYTES:
+                        return self._failed_request(offset, read_error, _recover)
+                    # Keep the stream in step; this digest is discarded below.
+                    self._pad(remaining)
+                    self.recovered_reads += 1
+                self._flush()
+                line = self._read_line()
+            except _Cancelled as cancelled:
+                return self._failed_request(cancelled.offset, "CANCELLED", _recover)
+            except _PipeError as exc:
+                return self._failed_request(
+                    offset, read_error or ("ENGINE_STREAM_IO_ERROR: " + str(exc)), _recover)
+        finally:
+            self._busy = False
+        if not line:
+            return self._failed_request(offset, read_error or "NO_ENGINE_RESPONSE", _recover)
+        if read_error:
+            return offset, None, read_error
+        try:
+            return offset, json.loads(str(line)), None
+        except Exception:
+            return self._failed_request(offset, "INVALID_ENGINE_RESPONSE", _recover)
+
+    def hash_batch(self, items, context=None, _recover=True, adaptive_transfer=True):
+        """Hash several files in one request; returns one (bytes, result, error) per item.
+
+        An unreadable file is completed with zeros so the batch still finishes
+        (its digest is discarded). If the stream breaks, the engine is restarted
+        and the remaining files are hashed one at a time; results of a
+        half-sent batch are never awaited.
+        """
+        self.last_batch_recovered = False
+        if not items:
+            return []
+        problem = self._ready(_recover)
+        if problem:
+            return [(0, None, problem) for _item in items]
+        count = len(items)
+        header = JString(json.dumps({
+            "batch": count,
+            "requests": [{"size": int(size), "profile": str(profile)}
+                         for (_content, size, profile) in items],
+        }) + "\n").getBytes("US-ASCII")
+        offsets = [0] * count
+        read_errors = [None] * count
+        received = {}
+        failure = None
+        self._busy = True
+        self._touch()
+        try:
+            try:
+                self._write(header)
+                for index in range(count):
+                    content, size_bytes, _profile = items[index]
+                    size_bytes = int(size_bytes)
+                    try:
+                        offsets[index] = self._send_body(
+                            content, size_bytes,
+                            _transfer_buffer(size_bytes, adaptive_transfer),
+                            context, None, False)
+                    except _ReadFailure as exc:
+                        offsets[index] = exc.offset
+                        read_errors[index] = exc.detail
+                        remaining = size_bytes - exc.offset
+                        if remaining > PAD_LIMIT_BYTES:
+                            raise _PipeError("could not resynchronize after " + exc.detail)
+                        self._pad(remaining)
+                        self.recovered_reads += 1
+                self._flush()
+                for index in range(count):
+                    line = self._read_line()
+                    if not line:
+                        raise _PipeError("NO_ENGINE_RESPONSE")
+                    try:
+                        received[index] = json.loads(str(line))
+                    except Exception:
+                        raise _PipeError("INVALID_ENGINE_RESPONSE")
+            except _Cancelled:
+                failure = "CANCELLED"
+            except _PipeError as exc:
+                failure = "ENGINE_STREAM_IO_ERROR: " + str(exc)
+        finally:
+            self._busy = False
+
+        if failure is None:
+            results = []
+            for index in range(count):
+                if read_errors[index]:
+                    results.append((offsets[index], None, read_errors[index]))
+                else:
+                    results.append((offsets[index], received[index], None))
+            return results
+
+        # The stream is out of step: restart the engine, then hash whatever has
+        # no result yet one file at a time.
+        _offset, _none, detail = self._failed_request(0, failure, _recover)
+        self.last_batch_recovered = True
+        resend = _recover and failure != "CANCELLED"
+        if resend:
+            self.batch_fallbacks += 1
+        results = []
+        for index in range(count):
+            content, size_bytes, profile = items[index]
+            if index in received:
+                results.append((offsets[index], received[index], None))
+            elif read_errors[index]:
+                results.append((offsets[index], None, read_errors[index]))
+            elif not resend or self.dead:
+                results.append((offsets[index], None, detail))
+            else:
+                results.append(self.hash_content(
+                    content, size_bytes, context=context, profile=profile,
+                    adaptive_transfer=adaptive_transfer))
+        return results
+
+    # ── startup probes ──────────────────────────────────────────────────────
 
     def self_test(self):
         count, result, error = self.hash_content(_EmptyContent(), 0)
@@ -1028,19 +1342,7 @@ class _Sidecar(object):
         return True, "published empty-input vector passed"
 
     def batch_self_test(self):
-        """Verify the sidecar actually understands the batch wire protocol
-        ({"batch": M, "requests": [...]}) before any real evidence is queued
-        through it.
-
-        A sidecar exe built from a pre-batching optimized_blake3.py doesn't
-        recognize the "batch" key, raises inside its own request parser on
-        the first real batch, and desyncs this persistent connection for the
-        rest of the job -- corrupting every file processed afterward,
-        including the evidence-source and comparison passes the HTML report
-        depends on. There is no reliable way to detect that after the fact,
-        so this sends one deterministic, throwaway batch request up front and
-        fails loudly if the sidecar doesn't answer it correctly.
-        """
+        """Verify the engine speaks the batch protocol before evidence is sent."""
         try:
             results = self.hash_batch(
                 [(_EmptyContent(), 0, "blake3_optimized")],
@@ -1063,9 +1365,6 @@ class _Sidecar(object):
                 "built before batching was added to optimized_blake3.py"
                 % (error or (result.get("message") if result else "no result"))
             )
-        # Even a passing probe leaves no guarantee the connection is clean if
-        # anything upstream partially desynced it; force a fresh, validated
-        # connection before any real evidence work begins.
         try:
             self._restart_and_validate()
         except Exception as exc:
@@ -1073,11 +1372,7 @@ class _Sidecar(object):
         return True, "batch protocol probe passed"
 
     def profiles_self_test(self, profiles):
-        """Hash an empty input with every engine profile the job will use.
-
-        Confirms the packaged engine supports the selected configuration and
-        the verification passes before any evidence is read.
-        """
+        """Hash an empty input with every engine profile the job will use."""
         checked = []
         for profile in profiles:
             if profile in checked:
@@ -1093,154 +1388,11 @@ class _Sidecar(object):
             checked.append(profile)
         return True, "engine profiles verified: " + ", ".join(checked)
 
-    def hash_batch(self, items, context=None, _recover=True, adaptive_transfer=True):
-        """Hash multiple files in a single IPC round-trip.
-
-        Parameters
-        ----------
-        items : list of (content, size_bytes, profile)
-            Each ``content`` must support the Autopsy AbstractFile.read()
-            interface.  ``size_bytes`` is the declared byte count.
-
-        Returns
-        -------
-        list of (actual_bytes_read, result_dict_or_None, error_string_or_None)
-            One tuple per input item in the same order as ``items``.
-        """
-        if not items:
-            return []
-
-        # ── 1. Build and send the batch header ──────────────────────────────
-        requests_meta = [
-            {"size": int(sz), "profile": str(prof)}
-            for (_, sz, prof) in items
-        ]
-        batch_header = json.dumps({
-            "batch": len(items),
-            "requests": requests_meta,
-        })
-        header_bytes = JString(batch_header + "\n").getBytes("US-ASCII")
-        try:
-            self.output.write(header_bytes)
-        except Exception as exc:
-            err = "BATCH_HEADER_IO_ERROR: " + str(exc)
-            if _recover:
-                try:
-                    self._restart_and_validate()
-                    err += "; ENGINE_RESTARTED_AND_SELF_TESTED"
-                except Exception as re:
-                    err += "; ENGINE_RESTART_FAILED: " + str(re)
-            return [(0, None, err)] * len(items)
-
-        # ── 2. Stream all file bytes back-to-back ────────────────────────────
-        offsets = []
-        errors = []
-        desync = False
-        for (content, size_bytes, profile) in items:
-            size_bytes = int(size_bytes)
-            chunk_size = _transfer_buffer(size_bytes, adaptive_transfer)
-            buffer = self._buffer(chunk_size)
-            offset = 0
-            item_error = None
-
-            if desync:
-                # After a mid-batch send failure the pipe is desynchronised;
-                # mark all remaining items without trying to read results.
-                offsets.append(0)
-                errors.append("BATCH_DESYNC_BEFORE_SEND")
-                continue
-
-            try:
-                while offset < size_bytes:
-                    if context is not None:
-                        try:
-                            if context.isJobCancelled():
-                                item_error = "CANCELLED"
-                                desync = True
-                                break
-                        except Exception:
-                            pass
-                    requested = min(chunk_size, size_bytes - offset)
-                    count = content.read(buffer, offset, requested)
-                    if count <= 0:
-                        break
-                    self.output.write(buffer, 0, count)
-                    offset += count
-            except Exception as exc:
-                item_error = "AUTOPSY_STREAM_IO_ERROR: " + str(exc)
-                desync = True
-
-            if item_error is None and offset != size_bytes:
-                item_error = "SHORT_READ (%d of %d bytes)" % (offset, size_bytes)
-                desync = True
-
-            offsets.append(offset)
-            errors.append(item_error)
-
-        # ── 3. Flush once for the entire batch ───────────────────────────────
-        try:
-            self.output.flush()
-        except Exception as exc:
-            err = "BATCH_FLUSH_IO_ERROR: " + str(exc)
-            return [
-                (offsets[i] if i < len(offsets) else 0, None,
-                 errors[i] if (i < len(errors) and errors[i]) else err)
-                for i in range(len(items))
-            ]
-
-        # ── 4. Read N result lines (sidecar writes them all before flushing) ─
-        results = []
-        for i in range(len(items)):
-            actual = offsets[i] if i < len(offsets) else 0
-            send_error = errors[i] if i < len(errors) else "BATCH_SEND_INCOMPLETE"
-
-            if send_error:
-                # Pipe is desynchronised; restart once then mark all remaining.
-                if _recover:
-                    try:
-                        self._restart_and_validate()
-                        send_error += "; ENGINE_RESTARTED_AND_SELF_TESTED"
-                    except Exception as re:
-                        send_error += "; ENGINE_RESTART_FAILED: " + str(re)
-                    _recover = False  # restart only once per batch
-                results.append((actual, None, send_error))
-                for j in range(i + 1, len(items)):
-                    results.append((0, None, "BATCH_DESYNC_AFTER_ITEM_%d" % i))
-                return results
-
-            try:
-                line = self.input.readLine()
-            except Exception as exc:
-                read_err = "ENGINE_RESPONSE_IO_ERROR: " + str(exc)
-                if _recover:
-                    try:
-                        self._restart_and_validate()
-                        read_err += "; ENGINE_RESTARTED_AND_SELF_TESTED"
-                    except Exception as re:
-                        read_err += "; ENGINE_RESTART_FAILED: " + str(re)
-                results.append((actual, None, read_err))
-                for j in range(i + 1, len(items)):
-                    results.append((0, None, "BATCH_DESYNC_AFTER_ITEM_%d" % i))
-                return results
-
-            if not line:
-                results.append((actual, None, "NO_ENGINE_RESPONSE"))
-                for j in range(i + 1, len(items)):
-                    results.append((0, None, "BATCH_DESYNC_AFTER_ITEM_%d" % i))
-                return results
-
-            try:
-                results.append((actual, json.loads(str(line)), None))
-            except Exception:
-                results.append((actual, None, "INVALID_ENGINE_RESPONSE"))
-
-        return results
-
     def close(self):
+        self._closed = True
         self._stop()
         self._buffers = {}
         self._ahead_buffers = {}
-
 
 class _EmptyContent(object):
     def read(self, buffer, offset, requested):
@@ -1520,13 +1672,13 @@ def _hash_one(
     except Exception:
         pass
     if bridge_error:
-        if str(bridge_error).startswith("SHORT_READ"):
+        if str(bridge_error).startswith(UNREADABLE_PREFIXES):
             base.update({
                 "status": "skipped",
                 "error": bridge_error,
                 "reason": (
-                    "Autopsy returned fewer bytes than the declared content size; "
-                    "no digest was accepted"
+                    "Autopsy could not read the content (read error, or fewer bytes "
+                    "than the declared content size); no digest was accepted"
                 ),
                 "digest": "",
             })
@@ -1777,7 +1929,12 @@ def _startup_module(module, context):
     # Register before any file is processed, including file-only ingest jobs.
     _register_report_listener(module.job_id, context.getDataSource())
     module.engine_path = _engine_path()
-    module.sidecar = _Sidecar(module.engine_path)
+    try:
+        module.sidecar = _Sidecar(module.engine_path)
+    except Exception as exc:
+        raise IngestModule.IngestModuleException(
+            "Could not start optimized_blake3_hasher.exe (%s). Windows Smart App "
+            "Control or antivirus software may be blocking it." % exc)
     passed, message = module.sidecar.self_test()
     if not passed:
         module.sidecar.close()
@@ -1805,6 +1962,8 @@ def _startup_module(module, context):
             + module.config["label"] + " (" + profiles_message + "). Rebuild "
             "optimized_blake3_hasher.exe from the current optimized_blake3.py."
         )
+    # Restarts during the startup probes are expected; count only later ones.
+    module.sidecar.restart_count = 0
     with _JOBS_LOCK:
         stats = _job(module.job_id)
         stats["engine_path"] = module.engine_path
@@ -1822,6 +1981,8 @@ def _startup_module(module, context):
         stats["read_ahead"] = bool(READ_AHEAD)
         stats["file_cache_warmup"] = bool(FILE_CACHE_WARMUP)
         stats["stream_buffer_cap"] = STREAM_BUFFER_CAP
+        stats["stall_timeout_s"] = STALL_TIMEOUT_S
+        stats["warmup_max_bytes"] = WARMUP_MAX_BYTES
         warn_tiers = bool(BUFFER_TIERS_ERROR) and not stats.get("buffer_tiers_warned")
         stats["buffer_tiers_warned"] = bool(stats.get("buffer_tiers_warned") or warn_tiers)
     if warn_tiers:
@@ -1831,8 +1992,20 @@ def _startup_module(module, context):
 
 
 def _shutdown_module(module):
-    if getattr(module, "sidecar", None) is not None:
-        module.sidecar.close()
+    sidecar = getattr(module, "sidecar", None)
+    if sidecar is not None:
+        if getattr(module, "job_id", None) is not None:
+            with _JOBS_LOCK:
+                stats = _job(module.job_id)
+                stats["engine_restarts"] = stats.get("engine_restarts", 0) + sidecar.restart_count
+                stats["recovered_reads"] = stats.get("recovered_reads", 0) + sidecar.recovered_reads
+                stats["batch_fallbacks"] = stats.get("batch_fallbacks", 0) + sidecar.batch_fallbacks
+                if sidecar.dead:
+                    stats["engine_unavailable"] = True
+        try:
+            sidecar.close()
+        except Exception:
+            pass
     if getattr(module, "job_id", None) is not None:
         _instance_finished(module.job_id)
 
@@ -1921,6 +2094,9 @@ class BLAKE3FileIngestModule(FileIngestModule):
         batch_elapsed_ms = max(
             0.0, (System.nanoTime() - batch_started_ns) / 1000000.0
         )
+        # True when the batch had to be re-sent one file at a time; its timing
+        # then includes an engine restart and is not a normal measurement.
+        recovered = bool(getattr(self.sidecar, "last_batch_recovered", False))
 
         # One round trip is measured for the whole batch. It is divided among
         # the batch's files in proportion to their sizes in bytes (Section 3.5),
@@ -1961,6 +2137,7 @@ class BLAKE3FileIngestModule(FileIngestModule):
                 "batch_mode": True,
                 "batch_elapsed_ms": round(batch_elapsed_ms, 3),
                 "batch_item_count": len(batch_results),
+                "batch_recovered": recovered,
                 "cache_control": ("untimed warm-up read" if all(warmed)
                                   else "no warm-up read"),
             }
@@ -1970,13 +2147,13 @@ class BLAKE3FileIngestModule(FileIngestModule):
                 pass
 
             if bridge_error:
-                if str(bridge_error).startswith("SHORT_READ"):
+                if str(bridge_error).startswith(UNREADABLE_PREFIXES):
                     base.update({
                         "status": "skipped",
                         "error": bridge_error,
                         "reason": (
-                            "Autopsy returned fewer bytes than the declared "
-                            "content size; no digest was accepted"
+                            "Autopsy could not read the content (read error, or fewer "
+                            "bytes than the declared content size); no digest was accepted"
                         ),
                         "digest": "",
                     })
@@ -2168,8 +2345,10 @@ class BLAKE3DataSourceIngestModule(DataSourceIngestModule):
             except Exception:
                 pass
 
+            evidence_size = int(data_source.getSize())
+            evidence_warmup = _warmup_allowed(EVIDENCE_CACHE_WARMUP, evidence_size)
             verification_count = len(VERIFICATION_PROFILES) if self.verification else 0
-            phase_count = (2 if EVIDENCE_CACHE_WARMUP else 1) + verification_count
+            phase_count = (2 if evidence_warmup else 1) + verification_count
 
             def phase_progress(phase_index):
                 # One progress_bar update per percent, not per transfer chunk.
@@ -2195,7 +2374,7 @@ class BLAKE3DataSourceIngestModule(DataSourceIngestModule):
             adaptive = self.config["adaptive_buffer"]
             measured_phase = 0
             warmup = None
-            if EVIDENCE_CACHE_WARMUP:
+            if evidence_warmup:
                 # Untimed pass that loads the image into the file cache.
                 warmup = _hash_one(
                     self.sidecar,
@@ -2237,6 +2416,12 @@ class BLAKE3DataSourceIngestModule(DataSourceIngestModule):
                     if row.get("status") == "ok" and not row["warmup_digest_matches"]:
                         row["status"] = "error"
                         row["error"] = "WARMUP_DIGEST_MISMATCH"
+            if EVIDENCE_CACHE_WARMUP and not evidence_warmup:
+                row["warmup_skipped"] = True
+                row["cache_control"] = (
+                    "warm-up skipped: %s is larger than the %s warm-up limit, so it "
+                    "cannot stay cached; every pass reads from disk"
+                    % (_format_bytes(evidence_size), _format_bytes(WARMUP_MAX_BYTES)))
             row["configuration"] = self.code
             if row["status"] == "ok" and self.verification:
                 comparison = _comparison_hashes(
@@ -2845,7 +3030,12 @@ def _generate_report(job_id):
         bytecount_badge = "badge-green" if bytecount_issue_count == 0 else "badge-red"
         bytecount_main_class = "is-good" if bytecount_issue_count == 0 else "is-bad"
 
-        if not EVIDENCE_CACHE_WARMUP:
+        if evidence.get("warmup_skipped"):
+            warmup_main = "SKIPPED"
+            warmup_detail = "image larger than the warm-up limit; read from disk"
+            warmup_badge = "badge-amber"
+            warmup_main_class = "is-warn"
+        elif not EVIDENCE_CACHE_WARMUP:
             warmup_main = "DISABLED"
             warmup_detail = "warm-up pass turned off"
             warmup_badge = "badge-amber"
@@ -3172,6 +3362,19 @@ def _generate_report(job_id):
             )
         )
 
+        unreadable_count = len([
+            row for row in rows
+            if str(row.get("error", "")).startswith(UNREADABLE_PREFIXES)])
+        recovery_events = stats.get("engine_restarts", 0) + stats.get("batch_fallbacks", 0)
+        recovery_text = (
+            "%d unreadable item(s) recorded and skipped; %d engine restart(s); "
+            "%d batch(es) re-sent one file at a time%s%s" % (
+                unreadable_count, stats.get("engine_restarts", 0),
+                stats.get("batch_fallbacks", 0),
+                "; the engine became unavailable and later items were recorded as errors"
+                if stats.get("engine_unavailable") else "",
+                "; exclude this run from the trials" if recovery_events
+                and stats.get("trial_block") else ""))
         case_name = _safe_case_name()
         examiner = _safe_examiner()
         generated = _local_timestamp()
@@ -3378,6 +3581,7 @@ section{margin-top:22px}
 <tr><th>Report completeness (Eq. 14)</th><td>%(completeness)s</td></tr>
 <tr><th>Digest agreement with baseline BLAKE3 (Eq. 13)</th><td>%(agreement)s</td></tr>
 <tr><th>Run CPU utilization (Eq. 5, files)</th><td>%(average_cpu)s</td></tr>
+<tr><th>Recovered problems</th><td>%(recovery_text)s</td></tr>
 <tr><th>Trials CSV</th><td>%(trials_csv)s</td></tr>
 </table></div>
 </section>
@@ -3532,6 +3736,7 @@ section{margin-top:22px}
                                  if run.get("digest_agreement_percent") not in ("", None)
                                  else "N/A (no baseline BLAKE3 comparison in this run)"),
             "trials_csv": _escape(trials_csv),
+            "recovery_text": _escape(recovery_text),
         }
 
         stats["optimized_job_totals"] = optimized_totals
